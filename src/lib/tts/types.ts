@@ -21,6 +21,10 @@ export interface SpeakRequest {
   stylePrompt?: string;
   /** Optional upcoming sentences to prefetch (used by cloud AI providers for seamless flow) */
   prefetchNextTexts?: string[];
+  /** True when starting playback or entering a new paragraph for a subtle fade-in. */
+  isParagraphStart?: boolean;
+  /** True when ending a paragraph, page, or queue for a subtle tail fade-out. */
+  isParagraphEnd?: boolean;
 }
 
 export interface TTSProvider {

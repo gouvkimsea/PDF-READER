@@ -4,8 +4,10 @@ import { getNarrationStylePrompt, prepareTextForNaturalSpeech } from '../voiceUt
 import type { SpeakCallbacks, SpeakRequest, TTSProvider } from './types';
 import {
   clampAudioVolume,
+  computeParagraphFadePlan,
   DEFAULT_PAUSE_FADE_OUT_MS,
   DEFAULT_RESUME_FADE_IN_MS,
+  getRemainingWallClockMs,
   VolumeFadeController,
 } from './volumeFade';
 import {
@@ -53,6 +55,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
   private targetVolume = 1;
   private isPausedState = false;
   private isFadingOutToPause = false;
+  private isFadingOutForParagraphEnd = false;
   private endedDuringPause = false;
   private pendingOnEnd: (() => void) | null = null;
   private wordSyncInterval: number | null = null;
@@ -176,6 +179,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
     this.sessionToken++;
     this.isPausedState = false;
     this.isFadingOutToPause = false;
+    this.isFadingOutForParagraphEnd = false;
     this.endedDuringPause = false;
     this.pendingOnEnd = null;
     if (this.abortController) {
@@ -195,6 +199,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
     }
 
     this.isPausedState = true;
+    this.isFadingOutForParagraphEnd = false;
     const audio = this.activeAudio;
     if (audio.paused) return;
 
@@ -216,6 +221,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
   resume(): void {
     this.isPausedState = false;
     this.isFadingOutToPause = false;
+    this.isFadingOutForParagraphEnd = false;
 
     if (this.endedDuringPause) {
       this.endedDuringPause = false;
@@ -251,7 +257,12 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
     this.targetVolume = nextVolume;
     if (!this.activeAudio) return;
 
-    if (this.isPausedState || this.isFadingOutToPause || this.activeAudio.paused) {
+    if (
+      this.isPausedState ||
+      this.isFadingOutToPause ||
+      this.isFadingOutForParagraphEnd ||
+      this.activeAudio.paused
+    ) {
       return;
     }
 
@@ -311,7 +322,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
       audio.mozPreservesPitch = true;
       audio.webkitPreservesPitch = true;
       audio.playbackRate = Math.max(0.5, Math.min(2.0, request.rate || 1.0));
-      audio.volume = this.targetVolume;
+      audio.volume = request.isParagraphStart ? 0 : this.targetVolume;
 
       this.activeObjectUrl = objectUrl;
       this.activeAudio = audio;
@@ -320,6 +331,8 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
       let cachedTimelineDuration = -1;
       let cachedTimeline: WordTimingEntry[] = [];
       let lastEmittedWordIndex = -1;
+      let paragraphFadeInStarted = false;
+      let paragraphFadeOutTriggered = false;
 
       const emitWordAtCurrentTime = () => {
         if (token !== this.sessionToken || originalWords.length === 0) return;
@@ -338,8 +351,48 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
         }
       };
 
+      const checkParagraphFadeOut = () => {
+        if (
+          !request.isParagraphEnd ||
+          paragraphFadeOutTriggered ||
+          this.isPausedState ||
+          this.isFadingOutToPause
+        ) {
+          return;
+        }
+        const remainingMs = getRemainingWallClockMs(
+          audio.currentTime,
+          audio.duration,
+          audio.playbackRate
+        );
+        if (remainingMs === null) return;
+        const totalWallMs = (audio.duration * 1000) / Math.max(0.5, audio.playbackRate);
+        const fadePlan = computeParagraphFadePlan(
+          totalWallMs,
+          Boolean(request.isParagraphStart),
+          true
+        );
+        if (fadePlan.fadeOutMs > 0 && remainingMs <= fadePlan.fadeOutMs + 15) {
+          paragraphFadeOutTriggered = true;
+          this.isFadingOutForParagraphEnd = true;
+          this.fadeController.fadeTo({
+            toVolume: 0,
+            durationMs: Math.max(40, Math.min(fadePlan.fadeOutMs, remainingMs)),
+            onComplete: () => {
+              if (token !== this.sessionToken) return;
+              this.isFadingOutForParagraphEnd = false;
+            },
+          });
+        }
+      };
+
       const ensureWordSyncLoop = () => {
-        if (this.wordSyncInterval !== null || originalWords.length === 0) return;
+        if (
+          this.wordSyncInterval !== null ||
+          (originalWords.length === 0 && !request.isParagraphEnd)
+        ) {
+          return;
+        }
         this.wordSyncInterval = window.setInterval(() => {
           if (token !== this.sessionToken || this.activeAudio !== audio) {
             this.stopWordSync();
@@ -347,6 +400,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
           }
           if (audio.paused || audio.ended) return;
           emitWordAtCurrentTime();
+          checkParagraphFadeOut();
         }, 30);
       };
 
@@ -357,6 +411,32 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
         ensureWordSyncLoop();
         if (!hasStarted) {
           hasStarted = true;
+          if (
+            request.isParagraphStart &&
+            !paragraphFadeInStarted &&
+            !this.isPausedState &&
+            !this.isFadingOutToPause
+          ) {
+            paragraphFadeInStarted = true;
+            const totalWallMs =
+              Number.isFinite(audio.duration) && audio.duration > 0
+                ? (audio.duration * 1000) / Math.max(0.5, audio.playbackRate)
+                : estimateSentenceDurationMs(cleanText, request.rate || 1.0);
+            const fadePlan = computeParagraphFadePlan(
+              totalWallMs,
+              true,
+              Boolean(request.isParagraphEnd)
+            );
+            if (fadePlan.fadeInMs > 0) {
+              this.fadeController.fadeTo({
+                fromVolume: 0,
+                toVolume: this.targetVolume,
+                durationMs: fadePlan.fadeInMs,
+              });
+            } else {
+              audio.volume = this.targetVolume;
+            }
+          }
           callbacks.onStart?.();
         }
       };
@@ -364,6 +444,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
       audio.onended = () => {
         if (token !== this.sessionToken) return;
         this.stopWordSync();
+        this.isFadingOutForParagraphEnd = false;
         if (this.isPausedState || this.isFadingOutToPause) {
           this.isFadingOutToPause = false;
           this.endedDuringPause = true;

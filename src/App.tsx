@@ -501,6 +501,13 @@ export default function App() {
           prefetchNextTexts.push(currentQueue[stepIndex + 2].text);
         }
 
+        const prevItem = stepIndex > 0 ? currentQueue[stepIndex - 1] : null;
+        const nextItem =
+          stepIndex + 1 <= modeEndIndexRef.current ? currentQueue[stepIndex + 1] : null;
+        const isParagraphStart =
+          stepIndex === clampedIndex || !prevItem || prevItem.paragraphId !== item.paragraphId;
+        const isParagraphEnd = !nextItem || nextItem.paragraphId !== item.paragraphId;
+
         void engine.speak(
           {
             text: item.text,
@@ -511,6 +518,8 @@ export default function App() {
             styleId: activePrefs.narrationStyle,
             stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
             prefetchNextTexts,
+            isParagraphStart,
+            isParagraphEnd,
           },
           {
             onStart: () => {

@@ -7,12 +7,28 @@ import {
 } from '../voiceUtils';
 import type { SpeakCallbacks, SpeakRequest, TTSProvider } from './types';
 import {
+  clampAudioVolume,
+  computeParagraphFadePlan,
+  DEFAULT_PAUSE_FADE_OUT_MS,
+  DEFAULT_RESUME_FADE_IN_MS,
+  VolumeFadeController,
+} from './volumeFade';
+import {
   buildWordTimingTimeline,
   estimateSentenceDurationMs,
   extractWordRangesFromText,
   findWordAtTime,
   mapSpokenBoundaryToOriginalCharIndex,
 } from './wordSync';
+
+interface ActiveParagraphFadeState {
+  token: number;
+  utterance: SpeechSynthesisUtterance;
+  fadeOutMs: number;
+  remainingOutDelayMs: number;
+  startedAtMs: number;
+  outTriggered: boolean;
+}
 
 export class BrowserSpeechEngine implements TTSProvider {
   readonly id = 'browser' as const;
@@ -21,6 +37,11 @@ export class BrowserSpeechEngine implements TTSProvider {
 
   private sessionToken = 0;
   private isPausedState = false;
+  private isFadingOutToPause = false;
+  private isFadingOutForParagraphEnd = false;
+  private endedDuringPause = false;
+  private pendingOnEnd: (() => void) | null = null;
+  private pendingResumeChunkFn: ((fadeInOnStart?: boolean) => void) | null = null;
   private activeUtterance: SpeechSynthesisUtterance | null = null;
   private cachedRawVoices: SpeechSynthesisVoice[] = [];
   private voiceListeners = new Set<(voices: BrowserVoiceOption[]) => void>();
@@ -28,9 +49,19 @@ export class BrowserSpeechEngine implements TTSProvider {
   private startWatchdog: number | null = null;
   private fallbackWordTimer: number | null = null;
   private fallbackDelayTimer: number | null = null;
+  private paragraphFadeOutTimer: number | null = null;
+  private paragraphFadeState: ActiveParagraphFadeState | null = null;
   private fallbackStartMs = 0;
   private fallbackAccumulatedMs = 0;
   private targetVolume = 1;
+  private fadeController = new VolumeFadeController({
+    readVolume: () => this.activeUtterance?.volume ?? this.targetVolume,
+    applyVolume: (vol) => {
+      if (this.activeUtterance) {
+        this.activeUtterance.volume = clampAudioVolume(vol);
+      }
+    },
+  });
 
   constructor() {
     this.bindVoiceLoading();
@@ -49,6 +80,7 @@ export class BrowserSpeechEngine implements TTSProvider {
     this.voicesBound = true;
 
     const refresh = () => {
+      if (!this.isSupported()) return;
       const list = window.speechSynthesis.getVoices();
       if (list && list.length > 0) {
         this.cachedRawVoices = list;
@@ -120,9 +152,72 @@ export class BrowserSpeechEngine implements TTSProvider {
     }
   }
 
+  private clearParagraphFadeTimer(): void {
+    if (this.paragraphFadeOutTimer !== null) {
+      window.clearTimeout(this.paragraphFadeOutTimer);
+      this.paragraphFadeOutTimer = null;
+    }
+    this.paragraphFadeState = null;
+    this.isFadingOutForParagraphEnd = false;
+  }
+
+  private scheduleParagraphFadeOut(): void {
+    if (this.paragraphFadeOutTimer !== null) {
+      window.clearTimeout(this.paragraphFadeOutTimer);
+      this.paragraphFadeOutTimer = null;
+    }
+    const state = this.paragraphFadeState;
+    if (!state || state.outTriggered || this.isPausedState || this.isFadingOutToPause) return;
+
+    state.startedAtMs = performance.now();
+    this.paragraphFadeOutTimer = window.setTimeout(() => {
+      this.paragraphFadeOutTimer = null;
+      if (
+        this.paragraphFadeState !== state ||
+        state.token !== this.sessionToken ||
+        this.activeUtterance !== state.utterance ||
+        this.isPausedState ||
+        this.isFadingOutToPause
+      ) {
+        return;
+      }
+      state.outTriggered = true;
+      this.isFadingOutForParagraphEnd = true;
+      this.fadeController.fadeTo({
+        toVolume: 0,
+        durationMs: state.fadeOutMs,
+        onComplete: () => {
+          if (state.token !== this.sessionToken) return;
+          this.isFadingOutForParagraphEnd = false;
+        },
+      });
+    }, Math.max(0, state.remainingOutDelayMs));
+  }
+
+  private pauseParagraphFadeOutTimer(): void {
+    if (this.paragraphFadeOutTimer !== null) {
+      window.clearTimeout(this.paragraphFadeOutTimer);
+      this.paragraphFadeOutTimer = null;
+    }
+    if (this.paragraphFadeState && !this.paragraphFadeState.outTriggered) {
+      const elapsed = Math.max(0, performance.now() - this.paragraphFadeState.startedAtMs);
+      this.paragraphFadeState.remainingOutDelayMs = Math.max(
+        0,
+        this.paragraphFadeState.remainingOutDelayMs - elapsed
+      );
+    }
+  }
+
   stop(): void {
     this.sessionToken++;
     this.isPausedState = false;
+    this.isFadingOutToPause = false;
+    this.isFadingOutForParagraphEnd = false;
+    this.endedDuringPause = false;
+    this.pendingOnEnd = null;
+    this.pendingResumeChunkFn = null;
+    this.fadeController.cancel();
+    this.clearParagraphFadeTimer();
     this.activeUtterance = null;
     this.clearWatchdog();
     this.clearWordFallbackTimers();
@@ -141,14 +236,47 @@ export class BrowserSpeechEngine implements TTSProvider {
     if (!this.isPausedState && this.fallbackWordTimer !== null) {
       this.fallbackAccumulatedMs += Math.max(0, performance.now() - this.fallbackStartMs);
     }
-    this.isPausedState = true;
-    try {
-      if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
-        window.speechSynthesis.pause();
-      }
-    } catch {
-      // Some browsers do not support native pause cleanly
+    this.pauseParagraphFadeOutTimer();
+
+    if (this.isPausedState && (this.isFadingOutToPause || window.speechSynthesis.paused)) {
+      return;
     }
+
+    this.isPausedState = true;
+    this.isFadingOutForParagraphEnd = false;
+
+    const utterance = this.activeUtterance;
+    if (!utterance || window.speechSynthesis.paused) {
+      this.fadeController.cancel();
+      try {
+        if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+          window.speechSynthesis.pause();
+        }
+      } catch {
+        // Some browsers do not support native pause cleanly
+      }
+      return;
+    }
+
+    this.isFadingOutToPause = true;
+    const token = this.sessionToken;
+    this.fadeController.fadeTo({
+      toVolume: 0,
+      durationMs: DEFAULT_PAUSE_FADE_OUT_MS,
+      onComplete: () => {
+        if (token !== this.sessionToken) return;
+        this.isFadingOutToPause = false;
+        if (this.isPausedState && this.activeUtterance === utterance) {
+          try {
+            if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
+              window.speechSynthesis.pause();
+            }
+          } catch {
+            // Some browsers do not support native pause cleanly
+          }
+        }
+      },
+    });
   }
 
   resume(): void {
@@ -156,18 +284,80 @@ export class BrowserSpeechEngine implements TTSProvider {
     if (this.isPausedState && this.fallbackWordTimer !== null) {
       this.fallbackStartMs = performance.now();
     }
+
     this.isPausedState = false;
-    try {
-      if (window.speechSynthesis.paused) {
-        window.speechSynthesis.resume();
+    this.isFadingOutToPause = false;
+    this.isFadingOutForParagraphEnd = false;
+
+    if (this.endedDuringPause) {
+      this.endedDuringPause = false;
+      const onEnd = this.pendingOnEnd;
+      this.pendingOnEnd = null;
+      this.fadeController.cancel();
+      this.clearParagraphFadeTimer();
+      this.activeUtterance = null;
+      this.clearWatchdog();
+      this.clearWordFallbackTimers();
+      onEnd?.();
+      return;
+    }
+
+    if (this.pendingResumeChunkFn) {
+      const startNext = this.pendingResumeChunkFn;
+      this.pendingResumeChunkFn = null;
+      startNext(true);
+      return;
+    }
+
+    const utterance = this.activeUtterance;
+    const wasNativePaused = Boolean(window.speechSynthesis.paused);
+    if (wasNativePaused) {
+      this.fadeController.cancel();
+      if (utterance) {
+        utterance.volume = 0;
       }
-    } catch {
-      // Ignore resume errors
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // Ignore resume errors
+      }
+    }
+
+    if (utterance) {
+      const startVol = wasNativePaused ? 0 : utterance.volume;
+      this.fadeController.fadeTo({
+        fromVolume: startVol,
+        toVolume: this.targetVolume,
+        durationMs: DEFAULT_RESUME_FADE_IN_MS,
+      });
+      this.scheduleParagraphFadeOut();
     }
   }
 
   setVolume(volume: number): void {
-    this.targetVolume = Math.max(0, Math.min(1, volume));
+    const nextVolume = clampAudioVolume(volume);
+    this.targetVolume = nextVolume;
+    const utterance = this.activeUtterance;
+    if (!utterance) return;
+
+    if (
+      this.isPausedState ||
+      this.isFadingOutToPause ||
+      this.isFadingOutForParagraphEnd ||
+      window.speechSynthesis.paused
+    ) {
+      return;
+    }
+
+    if (this.fadeController.isActive()) {
+      this.fadeController.fadeTo({
+        toVolume: nextVolume,
+        durationMs: DEFAULT_RESUME_FADE_IN_MS,
+      });
+      return;
+    }
+
+    utterance.volume = nextVolume;
   }
 
   setRate(_rate: number): void {
@@ -188,10 +378,12 @@ export class BrowserSpeechEngine implements TTSProvider {
 
     this.stop();
     const token = this.sessionToken;
-    this.targetVolume = Math.max(0, Math.min(1, request.volume ?? 1.0));
+    this.targetVolume = clampAudioVolume(request.volume ?? 1.0);
+    this.pendingOnEnd = callbacks.onEnd ?? null;
 
     const chunks = splitIntoSpeechChunks(naturalText, 220);
     if (chunks.length === 0) {
+      this.pendingOnEnd = null;
       callbacks.onEnd?.();
       return;
     }
@@ -242,20 +434,34 @@ export class BrowserSpeechEngine implements TTSProvider {
       this.fallbackWordTimer = window.setInterval(emitCurrent, 45);
     };
 
-    const speakChunkAt = (chunkIdx: number) => {
+    const speakChunkAt = (chunkIdx: number, fadeInOnChunkStart = false) => {
       if (token !== this.sessionToken) return;
       if (chunkIdx >= chunks.length) {
+        this.fadeController.cancel();
+        this.clearParagraphFadeTimer();
         this.activeUtterance = null;
         this.clearWatchdog();
         this.clearWordFallbackTimers();
-        callbacks.onEnd?.();
+        const onEnd = this.pendingOnEnd;
+        this.pendingOnEnd = null;
+        onEnd?.();
         return;
       }
 
       const chunk = chunks[chunkIdx];
+      const isParagraphStartChunk = chunkIdx === 0 && Boolean(request.isParagraphStart);
+      const isParagraphEndChunk = chunkIdx === chunks.length - 1 && Boolean(request.isParagraphEnd);
+      const shouldFadeInChunk = isParagraphStartChunk || fadeInOnChunkStart;
+      const chunkEstMs = estimateSentenceDurationMs(chunk.text, request.rate || 1.0);
+      const chunkFadePlan = computeParagraphFadePlan(
+        chunkEstMs,
+        shouldFadeInChunk,
+        isParagraphEndChunk
+      );
+
       const utterance = new SpeechSynthesisUtterance(chunk.text);
       utterance.rate = Math.max(0.5, Math.min(2.0, request.rate || 1.0));
-      utterance.volume = this.targetVolume;
+      utterance.volume = shouldFadeInChunk ? 0 : this.targetVolume;
       utterance.pitch = Math.max(0.8, Math.min(1.2, request.pitch ?? 0.98));
 
       if (selectedVoice) {
@@ -272,6 +478,40 @@ export class BrowserSpeechEngine implements TTSProvider {
         if (token !== this.sessionToken) return;
         chunkStarted = true;
         this.clearWatchdog();
+
+        if (!this.isPausedState && !this.isFadingOutToPause) {
+          if (shouldFadeInChunk) {
+            const fadeInDuration = fadeInOnChunkStart
+              ? DEFAULT_RESUME_FADE_IN_MS
+              : chunkFadePlan.fadeInMs;
+            if (fadeInDuration > 0) {
+              this.fadeController.fadeTo({
+                fromVolume: 0,
+                toVolume: this.targetVolume,
+                durationMs: fadeInDuration,
+              });
+            } else {
+              utterance.volume = this.targetVolume;
+            }
+          }
+
+          if (
+            isParagraphEndChunk &&
+            chunkFadePlan.fadeOutDelayMs !== null &&
+            chunkFadePlan.fadeOutMs > 0
+          ) {
+            this.paragraphFadeState = {
+              token,
+              utterance,
+              fadeOutMs: chunkFadePlan.fadeOutMs,
+              remainingOutDelayMs: chunkFadePlan.fadeOutDelayMs,
+              startedAtMs: performance.now(),
+              outTriggered: false,
+            };
+            this.scheduleParagraphFadeOut();
+          }
+        }
+
         if (!startedNotified) {
           startedNotified = true;
           callbacks.onStart?.();
@@ -313,6 +553,20 @@ export class BrowserSpeechEngine implements TTSProvider {
         if (token !== this.sessionToken || chunkSettled) return;
         chunkSettled = true;
         this.clearWatchdog();
+        this.fadeController.cancel();
+        this.clearParagraphFadeTimer();
+
+        if (this.isPausedState || this.isFadingOutToPause) {
+          this.isFadingOutToPause = false;
+          this.activeUtterance = null;
+          if (chunkIdx + 1 >= chunks.length) {
+            this.endedDuringPause = true;
+          } else {
+            this.pendingResumeChunkFn = (fadeIn) => speakChunkAt(chunkIdx + 1, Boolean(fadeIn));
+          }
+          return;
+        }
+
         speakChunkAt(chunkIdx + 1);
       };
 
@@ -321,14 +575,20 @@ export class BrowserSpeechEngine implements TTSProvider {
         chunkSettled = true;
         this.clearWatchdog();
         this.clearWordFallbackTimers();
+        this.fadeController.cancel();
+        this.clearParagraphFadeTimer();
         if (event.error === 'canceled' || event.error === 'interrupted') {
           return;
         }
+        this.pendingOnEnd = null;
+        this.activeUtterance = null;
         callbacks.onError?.(
           `Browser speech unavailable (${event.error || 'no system voice'}). Check your OS/browser speech voices or switch to AI Neural Voice when online.`
         );
       };
 
+      this.fadeController.cancel();
+      this.clearParagraphFadeTimer();
       this.activeUtterance = utterance;
 
       if (hasNoVoices && chunkIdx === 0) {
@@ -350,6 +610,7 @@ export class BrowserSpeechEngine implements TTSProvider {
         }
       } catch (err) {
         if (token !== this.sessionToken) return;
+        this.pendingOnEnd = null;
         const msg = err instanceof Error ? err.message : 'Unable to start browser speech synthesis.';
         callbacks.onError?.(msg);
       }

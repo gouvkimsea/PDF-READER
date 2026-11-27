@@ -41,11 +41,17 @@ import {
 } from './viewportWindow';
 import { buildOfflineLocalExcerptAnswer } from './localAi';
 import {
+  computeParagraphFadePlan,
+  DEFAULT_PARAGRAPH_FADE_IN_MS,
+  DEFAULT_PARAGRAPH_FADE_OUT_MS,
   DEFAULT_PAUSE_FADE_OUT_MS,
   DEFAULT_RESUME_FADE_IN_MS,
+  getRemainingWallClockMs,
   interpolateFadeVolume,
   VolumeFadeController,
 } from './tts/volumeFade';
+import { BrowserSpeechEngine } from './tts/browserSpeechEngine';
+import { GeminiNeuralVoiceEngine } from './tts/aiVoiceEngine';
 import {
   buildWordTimingTimeline,
   estimateSentenceDurationMs,
@@ -462,6 +468,357 @@ test('wordSync builds monotonic timeline and aligns spoken boundaries back to or
   }));
   assert.equal(findWordBoxByCharIndex(sampleBoxes, sentence.indexOf('practice'))?.text, 'practice,');
   assert.equal(findWordBoxByCharIndex(sampleBoxes, sentence.indexOf('in') - 1)?.text, 'in');
+});
+
+test('computeParagraphFadePlan and getRemainingWallClockMs scale transitions cleanly across durations and speeds', () => {
+  const normal = computeParagraphFadePlan(2400, true, true);
+  assert.equal(normal.fadeInMs, DEFAULT_PARAGRAPH_FADE_IN_MS);
+  assert.equal(normal.fadeOutMs, DEFAULT_PARAGRAPH_FADE_OUT_MS);
+  assert.equal(normal.fadeOutDelayMs, 2400 - DEFAULT_PARAGRAPH_FADE_OUT_MS);
+
+  // Short clips avoid overlapping entrance/exit ramps and ultra-short clips skip tail fade-out
+  const shortClip = computeParagraphFadePlan(200, true, true);
+  assert.ok(shortClip.fadeInMs >= 40 && shortClip.fadeInMs < 100);
+  assert.equal(shortClip.fadeOutMs, 0);
+  assert.equal(shortClip.fadeOutDelayMs, null);
+
+  const midClip = computeParagraphFadePlan(400, true, true);
+  assert.ok(midClip.fadeInMs + midClip.fadeOutMs <= 320);
+  assert.ok(midClip.fadeOutDelayMs !== null && midClip.fadeOutDelayMs >= midClip.fadeInMs);
+
+  // Wall-clock remaining ms accounts for playbackRate
+  assert.equal(getRemainingWallClockMs(1.5, 2.0, 1.0), 500);
+  assert.equal(getRemainingWallClockMs(1.5, 2.0, 2.0), 250);
+  assert.equal(getRemainingWallClockMs(0, 0, 1.0), null);
+});
+
+test('BrowserSpeechEngine fades volume in on paragraph start, out/in on pause/resume, and out on paragraph end', async () => {
+  const g = globalThis as Record<string, unknown>;
+  const origWindow = g.window;
+  const origUtterance = g.SpeechSynthesisUtterance;
+
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  interface MockUtterance {
+    text: string;
+    rate: number;
+    volume: number;
+    pitch: number;
+    lang: string;
+    voice: unknown;
+    onstart: (() => void) | null;
+    onboundary: ((ev: unknown) => void) | null;
+    onend: (() => void) | null;
+    onerror: ((ev: unknown) => void) | null;
+  }
+
+  const utterances: MockUtterance[] = [];
+  const volumeSamples: number[] = [];
+  let nativePauseCount = 0;
+  let nativeResumeCount = 0;
+  let speaking = false;
+  let paused = false;
+
+  class MockSpeechSynthesisUtterance implements MockUtterance {
+    text: string;
+    rate = 1;
+    private _vol = 1;
+    pitch = 1;
+    lang = 'en-US';
+    voice: unknown = null;
+    onstart: (() => void) | null = null;
+    onboundary: ((ev: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    constructor(text: string) {
+      this.text = text;
+    }
+    get volume() {
+      return this._vol;
+    }
+    set volume(v: number) {
+      this._vol = v;
+      volumeSamples.push(v);
+    }
+  }
+
+  const mockSynthesis = {
+    getVoices: () => [
+      {
+        voiceURI: 'mock-voice',
+        name: 'Samantha Natural',
+        lang: 'en-US',
+        localService: true,
+        default: true,
+      },
+    ],
+    addEventListener: () => {},
+    get speaking() {
+      return speaking;
+    },
+    get paused() {
+      return paused;
+    },
+    speak: (u: MockUtterance) => {
+      utterances.push(u);
+      speaking = true;
+      paused = false;
+      setTimeout(() => {
+        u.onstart?.();
+      }, 5);
+    },
+    pause: () => {
+      nativePauseCount++;
+      paused = true;
+    },
+    resume: () => {
+      nativeResumeCount++;
+      paused = false;
+    },
+    cancel: () => {
+      speaking = false;
+      paused = false;
+    },
+  };
+
+  const trackedTimeouts = new Set<ReturnType<typeof setTimeout>>();
+  const trackedIntervals = new Set<ReturnType<typeof setInterval>>();
+
+  g.SpeechSynthesisUtterance = MockSpeechSynthesisUtterance;
+  g.window = {
+    speechSynthesis: mockSynthesis,
+    setTimeout: (cb: (...args: unknown[]) => void, ms?: number) => {
+      const id = globalThis.setTimeout(() => {
+        trackedTimeouts.delete(id);
+        cb();
+      }, ms);
+      trackedTimeouts.add(id);
+      return id;
+    },
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => {
+      trackedTimeouts.delete(id);
+      globalThis.clearTimeout(id);
+    },
+    setInterval: (cb: (...args: unknown[]) => void, ms?: number) => {
+      const id = globalThis.setInterval(cb, ms);
+      trackedIntervals.add(id);
+      return id;
+    },
+    clearInterval: (id: ReturnType<typeof setInterval>) => {
+      trackedIntervals.delete(id);
+      globalThis.clearInterval(id);
+    },
+  };
+
+  try {
+    const engine = new BrowserSpeechEngine();
+    let started = false;
+    let ended = false;
+
+    await engine.speak(
+      {
+        text: 'Short paragraph ending here.',
+        rate: 2.0,
+        volume: 0.8,
+        voiceId: 'mock-voice',
+        isParagraphStart: true,
+        isParagraphEnd: true,
+      },
+      {
+        onStart: () => {
+          started = true;
+        },
+        onEnd: () => {
+          ended = true;
+        },
+      }
+    );
+
+    await delay(25);
+    assert.equal(started, true);
+    assert.equal(utterances.length, 1);
+    const active = utterances[0];
+    // Starts at 0 and fades up toward 0.8
+    assert.equal(volumeSamples[0], 0);
+    await delay(DEFAULT_PARAGRAPH_FADE_IN_MS + 40);
+    assert.ok(active.volume > 0.72, `expected faded-in volume near 0.8, got ${active.volume}`);
+
+    // Pause must ramp down smoothly before calling speechSynthesis.pause()
+    engine.pause();
+    assert.equal(nativePauseCount, 0);
+    await delay(DEFAULT_PAUSE_FADE_OUT_MS + 50);
+    assert.equal(nativePauseCount, 1);
+    assert.equal(active.volume, 0);
+
+    // Resume must call speechSynthesis.resume() and ramp volume back up to 0.8
+    engine.resume();
+    assert.equal(nativeResumeCount, 1);
+    await delay(DEFAULT_RESUME_FADE_IN_MS + 50);
+    assert.ok(active.volume > 0.72, `expected resumed volume near 0.8, got ${active.volume}`);
+
+    // Wait for paragraph-end tail fade-out on this short clip (~1000ms at 2.0x)
+    await delay(900);
+    assert.ok(active.volume < 0.15, `expected paragraph tail fade-out near 0, got ${active.volume}`);
+
+    // Cleanly stop at end
+    active.onend?.();
+    assert.equal(ended, true);
+    engine.stop();
+  } finally {
+    for (const id of trackedTimeouts) globalThis.clearTimeout(id);
+    for (const id of trackedIntervals) globalThis.clearInterval(id);
+    g.window = origWindow;
+    g.SpeechSynthesisUtterance = origUtterance;
+  }
+});
+
+test('GeminiNeuralVoiceEngine fades volume on paragraph breaks and pause/resume transitions', async () => {
+  const g = globalThis as Record<string, unknown>;
+  const origWindow = g.window;
+  const origAudio = g.Audio;
+  const origFetch = g.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  interface MockAudioInstance {
+    src: string;
+    volume: number;
+    playbackRate: number;
+    currentTime: number;
+    duration: number;
+    paused: boolean;
+    ended: boolean;
+    preservesPitch: boolean;
+    onplay: (() => void) | null;
+    onended: (() => void) | null;
+    onerror: (() => void) | null;
+    play: () => Promise<void>;
+    pause: () => void;
+  }
+
+  const audioInstances: MockAudioInstance[] = [];
+  const volumeTrace: number[] = [];
+
+  class MockAudio implements MockAudioInstance {
+    src: string;
+    private _vol = 1;
+    playbackRate = 1;
+    currentTime = 0;
+    duration = 1.2;
+    paused = true;
+    ended = false;
+    preservesPitch = true;
+    onplay: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(url: string) {
+      this.src = url;
+      audioInstances.push(this);
+    }
+
+    get volume() {
+      return this._vol;
+    }
+
+    set volume(v: number) {
+      this._vol = v;
+      volumeTrace.push(v);
+    }
+
+    async play() {
+      this.paused = false;
+      this.onplay?.();
+    }
+
+    pause() {
+      this.paused = true;
+    }
+  }
+
+  g.Audio = MockAudio;
+  g.fetch = async () =>
+    ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        audioBase64: Buffer.from('RIFFmock').toString('base64'),
+        mimeType: 'audio/wav',
+      }),
+    }) as Response;
+  URL.createObjectURL = () => 'blob:mock-audio';
+  URL.revokeObjectURL = () => {};
+  g.window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+  };
+
+  try {
+    const engine = new GeminiNeuralVoiceEngine();
+    let started = false;
+    let ended = false;
+
+    await engine.speak(
+      {
+        text: 'Neural paragraph narration flows gently between paragraphs.',
+        rate: 1.0,
+        volume: 0.9,
+        voiceId: 'Kore',
+        isParagraphStart: true,
+        isParagraphEnd: true,
+      },
+      {
+        onStart: () => {
+          started = true;
+        },
+        onEnd: () => {
+          ended = true;
+        },
+      }
+    );
+
+    assert.equal(started, true);
+    assert.equal(audioInstances.length, 1);
+    const clip = audioInstances[0];
+    assert.equal(volumeTrace[0], 0);
+
+    // Wait for paragraph-start fade-in to reach target 0.9
+    await delay(DEFAULT_PARAGRAPH_FADE_IN_MS + 40);
+    assert.ok(clip.volume > 0.82, `expected paragraph fade-in near 0.9, got ${clip.volume}`);
+
+    // Pause -> fade out -> paused -> resume -> fade in
+    engine.pause();
+    assert.equal(clip.paused, false);
+    await delay(DEFAULT_PAUSE_FADE_OUT_MS + 50);
+    assert.equal(clip.paused, true);
+    assert.equal(clip.volume, 0);
+
+    engine.resume();
+    assert.equal(clip.paused, false);
+    await delay(DEFAULT_RESUME_FADE_IN_MS + 50);
+    assert.ok(clip.volume > 0.82, `expected resumed volume near 0.9, got ${clip.volume}`);
+
+    // Advance near end of paragraph (remaining 100ms < 180ms paragraph fade-out window)
+    clip.currentTime = 1.1;
+    await delay(60); // allow 30ms sync interval + fade start
+    await delay(DEFAULT_PARAGRAPH_FADE_OUT_MS + 40);
+    assert.ok(clip.volume < 0.15, `expected paragraph tail fade-out near 0, got ${clip.volume}`);
+
+    clip.ended = true;
+    clip.onended?.();
+    assert.equal(ended, true);
+    engine.stop();
+  } finally {
+    g.window = origWindow;
+    g.Audio = origAudio;
+    g.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
 });
 
 
