@@ -4,9 +4,17 @@ import {
   buildOcrPageModel,
   detectChaptersFromPages,
   extractPageStructure,
+  locatePageCharRange,
+  locateSentenceRange,
+  markHeadersAndFooters,
   splitIntoSpeechChunks,
   splitSentenceRanges,
 } from './textExtraction';
+import {
+  buildNaturalSpeechMap,
+  mapSpokenRangeToOriginal,
+  normalizePdfSpanText,
+} from './textNormalization';
 import {
   buildReadingQueue,
   computeReadingProgress,
@@ -52,6 +60,12 @@ import {
 } from './tts/volumeFade';
 import { BrowserSpeechEngine } from './tts/browserSpeechEngine';
 import { GeminiNeuralVoiceEngine } from './tts/aiVoiceEngine';
+import {
+  inferWordLengthAt,
+  SpeechPositionTracker,
+  VoiceBoundaryMonitor,
+} from './tts/positionTracker';
+import { WordHighlightStore } from './tts/wordHighlightStore';
 import {
   buildWordTimingTimeline,
   estimateSentenceDurationMs,
@@ -819,6 +833,714 @@ test('GeminiNeuralVoiceEngine fades volume on paragraph breaks and pause/resume 
     URL.createObjectURL = origCreateObjectURL;
     URL.revokeObjectURL = origRevokeObjectURL;
   }
+});
+
+test('normalizePdfSpanText handles ligatures, curly quotes, apostrophes, soft hyphens, and spaces with exact source ranges', () => {
+  const raw = 'Ef\uFB01cient\u00A0\u00A0“read\u2019s”\u200B  multi\u00AD';
+  const norm = normalizePdfSpanText(raw);
+  assert.equal(norm.text, 'Efficient "read\'s" multi\u00AD');
+
+  // Ligature 'ﬁ' (raw index 2) expanded to 'fi' (norm indices 2, 3), both mapping back to raw[2..3)
+  assert.deepEqual(norm.sourceRanges[2], { start: 2, end: 3 });
+  assert.deepEqual(norm.sourceRanges[3], { start: 2, end: 3 });
+
+  // Zero-width space dropped without shifting 'm' in 'multi'
+  const mIdx = norm.text.indexOf('multi');
+  assert.equal(raw.slice(norm.sourceRanges[mIdx].start, norm.sourceRanges[mIdx].end), 'm');
+});
+
+test('buildNaturalSpeechMap prevents boundary drift across bullets, pipes, ampersands, and dashes', () => {
+  const orig = '• Audio & Reading | 10–20 Notes — Final word.';
+  const map = buildNaturalSpeechMap(orig);
+  assert.equal(map.spokenText, 'Audio and Reading, 10 to 20 Notes, Final word.');
+
+  for (const word of ['Audio', 'Reading', '10', '20', 'Notes', 'Final', 'word']) {
+    const spokenIdx = map.spokenText.indexOf(word);
+    const mapped = mapSpokenRangeToOriginal(map, spokenIdx, word.length);
+    assert.equal(
+      orig.slice(mapped.start, mapped.end),
+      word,
+      `Expected '${word}' to map exactly back to original text`
+    );
+  }
+});
+
+test('extractPageStructure tracks multi-line de-hyphenated WordBox rects, rotated spans, split words, and repeated words', () => {
+  const spans: RawTextSpan[] = [
+    { text: 'Repeat', x: 60, y: 100, width: 45, height: 14, fontSize: 12, spanIndex: 0 },
+    { text: 'ed', x: 105, y: 100, width: 16, height: 14, fontSize: 12, spanIndex: 1 },
+    { text: ' word compre-', x: 121, y: 100, width: 95, height: 14, fontSize: 12, spanIndex: 2 },
+    { text: 'hension test.', x: 60, y: 120, width: 90, height: 14, fontSize: 12, spanIndex: 3 },
+    { text: 'Repeated word in second para.', x: 60, y: 170, width: 200, height: 14, fontSize: 12, spanIndex: 4 },
+    {
+      text: 'Vertical',
+      x: 540,
+      y: 250,
+      width: 14,
+      height: 60,
+      fontSize: 12,
+      spanIndex: 5,
+      angle: Math.PI / 2,
+      originX: 550,
+      originY: 250,
+      advanceWidth: 60,
+    },
+  ];
+
+  const page = extractPageStructure(1, spans, 600, 800);
+  assert.ok(page.paragraphs.length >= 2);
+  const firstSentence = page.paragraphs[0].sentences[0];
+  assert.equal(firstSentence.text, 'Repeated word comprehension test.');
+
+  // 'Repeated' split across spans 0 and 1 must map to one WordBox spanning both source spans
+  const repeatedWord = firstSentence.words[0];
+  assert.equal(repeatedWord.text, 'Repeated');
+  assert.ok(repeatedWord.sourceSpans && repeatedWord.sourceSpans.length === 2);
+
+  // De-hyphenated 'comprehension' split across lines must keep rects on BOTH lines
+  const compWord = firstSentence.words.find((w) => w.text === 'comprehension');
+  assert.ok(compWord);
+  assert.ok(compWord.rects && compWord.rects.length === 2);
+  assert.ok(compWord.rects[1].y > compWord.rects[0].y);
+
+  // Repeated word in paragraph 2 has a distinct vertical position from paragraph 1
+  const secondParaWord = page.paragraphs[1].sentences[0].words[0];
+  assert.equal(secondParaWord.text, 'Repeated');
+  assert.ok(secondParaWord.rect.y > repeatedWord.rect.y + 0.05);
+});
+
+test('markHeadersAndFooters flags running headers, footers, and margin page numbers so readingQueue skips them', () => {
+  const makePage = (pageNum: number) =>
+    extractPageStructure(
+      pageNum,
+      [
+        { text: 'Journal of Acoustic Reading', x: 60, y: 30, width: 200, height: 12, fontSize: 10 },
+        { text: `Body paragraph on page ${pageNum}.`, x: 60, y: 140, width: 260, height: 14, fontSize: 12 },
+        { text: `Page ${pageNum}`, x: 280, y: 760, width: 50, height: 10, fontSize: 9 },
+      ],
+      600,
+      800
+    );
+
+  const pages = [makePage(1), makePage(2), makePage(3)];
+  markHeadersAndFooters(pages);
+
+  for (const p of pages) {
+    assert.equal(p.paragraphs[0].isHeaderFooter, true);
+    assert.equal(p.paragraphs[1].isHeaderFooter, undefined);
+    assert.equal(p.paragraphs[2].isHeaderFooter, true);
+  }
+
+  const queue = buildReadingQueue(pages);
+  assert.deepEqual(
+    queue.map((q) => q.text),
+    [
+      'Body paragraph on page 1.',
+      'Body paragraph on page 2.',
+      'Body paragraph on page 3.',
+    ]
+  );
+});
+
+test('BrowserSpeechEngine does not fake word highlights when boundary events are unsupported, and verifies real boundaries with race guards', async () => {
+  const g = globalThis as Record<string, unknown>;
+  const origWindow = g.window;
+  const origUtterance = g.SpeechSynthesisUtterance;
+  const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  interface MockUtterance {
+    text: string;
+    rate: number;
+    volume: number;
+    pitch: number;
+    lang: string;
+    voice: unknown;
+    onstart: (() => void) | null;
+    onboundary: ((ev: unknown) => void) | null;
+    onend: (() => void) | null;
+    onerror: ((ev: unknown) => void) | null;
+  }
+
+  const spokenUtterances: MockUtterance[] = [];
+  let speaking = false;
+  let paused = false;
+
+  class MockUtteranceCls implements MockUtterance {
+    text: string;
+    rate = 1;
+    volume = 1;
+    pitch = 1;
+    lang = 'en-US';
+    voice: unknown = null;
+    onstart: (() => void) | null = null;
+    onboundary: ((ev: unknown) => void) | null = null;
+    onend: (() => void) | null = null;
+    onerror: ((ev: unknown) => void) | null = null;
+    constructor(text: string) {
+      this.text = text;
+    }
+  }
+
+  const mockSynthesis = {
+    getVoices: () => [
+      { voiceURI: 'no-boundary-voice', name: 'Google US English', lang: 'en-US', localService: false, default: false },
+      { voiceURI: 'word-boundary-voice', name: 'Microsoft Aria Natural', lang: 'en-US', localService: true, default: true },
+    ],
+    addEventListener: () => {},
+    get speaking() { return speaking; },
+    get paused() { return paused; },
+    speak: (u: MockUtterance) => {
+      spokenUtterances.push(u);
+      speaking = true;
+      paused = false;
+      setTimeout(() => u.onstart?.(), 4);
+    },
+    pause: () => { paused = true; },
+    resume: () => { paused = false; },
+    cancel: () => { speaking = false; paused = false; },
+  };
+
+  const trackedTimeouts = new Set<ReturnType<typeof setTimeout>>();
+  g.SpeechSynthesisUtterance = MockUtteranceCls;
+  g.window = {
+    speechSynthesis: mockSynthesis,
+    setTimeout: (cb: (...args: unknown[]) => void, ms?: number) => {
+      const id = globalThis.setTimeout(() => {
+        trackedTimeouts.delete(id);
+        cb();
+      }, ms);
+      trackedTimeouts.add(id);
+      return id;
+    },
+    clearTimeout: (id: ReturnType<typeof setTimeout>) => {
+      trackedTimeouts.delete(id);
+      globalThis.clearTimeout(id);
+    },
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+  };
+
+  try {
+    const engine = new BrowserSpeechEngine();
+
+    // 1. Voice WITHOUT boundary events must NOT emit fake timed word boundaries
+    const fakeHits: number[] = [];
+    const modes: string[] = [];
+    let ended1 = false;
+    await engine.speak(
+      { text: 'Remote voice without word boundary support.', rate: 1.0, volume: 1.0, voiceId: 'no-boundary-voice' },
+      {
+        onBoundaryModeChange: (m) => modes.push(m),
+        onWordBoundary: (idx) => fakeHits.push(idx),
+        onEnd: () => { ended1 = true; },
+      }
+    );
+    await delay(280); // longer than old 220ms fake timer
+    assert.equal(fakeHits.length, 0);
+    assert.deepEqual(modes, ['sentence']);
+    spokenUtterances[0].onend?.();
+    assert.equal(ended1, true);
+    assert.equal(engine.getVoiceBoundaryCapability('no-boundary-voice'), 'unsupported');
+
+    // 2. Voice WITH boundary events maps normalized text accurately & rejects stale/backward/sentence events
+    const origSentence = '• Audio & Reading — Studio clarity.';
+    const wordHits: Array<{ start: number; len?: number }> = [];
+    const modes2: string[] = [];
+    await engine.speak(
+      { text: origSentence, rate: 1.25, volume: 1.0, voiceId: 'word-boundary-voice' },
+      {
+        onBoundaryModeChange: (m) => modes2.push(m),
+        onWordBoundary: (idx, len) => wordHits.push({ start: idx, len }),
+      }
+    );
+    await delay(30);
+    const u2 = spokenUtterances[1];
+    assert.equal(u2.text, 'Audio and Reading, Studio clarity.');
+
+    // Emit valid boundary for 'Audio'
+    u2.onboundary?.({ name: 'word', charIndex: u2.text.indexOf('Audio'), charLength: 5 });
+    await delay(35);
+    // Emit non-word ('sentence') boundary -> must be ignored
+    u2.onboundary?.({ name: 'sentence', charIndex: u2.text.indexOf('Reading'), charLength: 7 });
+    // Emit valid boundary for 'Studio'
+    u2.onboundary?.({ name: 'word', charIndex: u2.text.indexOf('Studio'), charLength: 6 });
+    // Emit out-of-order backward boundary -> must be ignored
+    u2.onboundary?.({ name: 'word', charIndex: u2.text.indexOf('Reading'), charLength: 7 });
+
+    assert.equal(wordHits.length, 2);
+    assert.equal(origSentence.slice(wordHits[0].start, wordHits[0].start + (wordHits[0].len ?? 5)), 'Audio');
+    assert.equal(origSentence.slice(wordHits[1].start, wordHits[1].start + (wordHits[1].len ?? 6)), 'Studio');
+    assert.deepEqual(modes2, ['sentence', 'word']);
+
+    // Stale utterance callbacks after stop() must be ignored
+    engine.stop();
+    u2.onboundary?.({ name: 'word', charIndex: u2.text.indexOf('clarity'), charLength: 7 });
+    assert.equal(wordHits.length, 2);
+
+    // 3. Rapid pause during 20ms pre-speak settle defers speak() until resume()
+    const countBeforeRapid = spokenUtterances.length;
+    const rapidPromise = engine.speak(
+      { text: 'Deferred until resume.', rate: 1.0, volume: 1.0, voiceId: 'word-boundary-voice' },
+      {}
+    );
+    engine.pause();
+    await rapidPromise;
+    await delay(30);
+    assert.equal(spokenUtterances.length, countBeforeRapid);
+    engine.resume();
+    await delay(10);
+    assert.equal(spokenUtterances.length, countBeforeRapid + 1);
+    engine.stop();
+  } finally {
+    for (const id of trackedTimeouts) globalThis.clearTimeout(id);
+    g.window = origWindow;
+    g.SpeechSynthesisUtterance = origUtterance;
+  }
+});
+
+test('GeminiNeuralVoiceEngine aligns spoken audio timeline cleanly back to normalized original text offsets', async () => {
+  const g = globalThis as Record<string, unknown>;
+  const origWindow = g.window;
+  const origAudio = g.Audio;
+  const origFetch = g.fetch;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  interface MockAudioInstance {
+    src: string;
+    volume: number;
+    playbackRate: number;
+    currentTime: number;
+    duration: number;
+    paused: boolean;
+    ended: boolean;
+    preservesPitch: boolean;
+    onplay: (() => void) | null;
+    onended: (() => void) | null;
+    onerror: (() => void) | null;
+    play: () => Promise<void>;
+    pause: () => void;
+  }
+
+  let clip: MockAudioInstance | null = null;
+  class MockAudio implements MockAudioInstance {
+    src: string;
+    volume = 1;
+    playbackRate = 1;
+    currentTime = 0;
+    duration = 2.0;
+    paused = true;
+    ended = false;
+    preservesPitch = true;
+    onplay: (() => void) | null = null;
+    onended: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(url: string) {
+      this.src = url;
+      clip = this;
+    }
+    async play() {
+      this.paused = false;
+      this.onplay?.();
+    }
+    pause() {
+      this.paused = true;
+    }
+  }
+
+  g.Audio = MockAudio;
+  g.fetch = async () =>
+    ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        audioBase64: Buffer.from('RIFFmock').toString('base64'),
+        mimeType: 'audio/wav',
+      }),
+    }) as Response;
+  URL.createObjectURL = () => 'blob:mock-ai-sync';
+  URL.revokeObjectURL = () => {};
+  g.window = {
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+  };
+
+  try {
+    const engine = new GeminiNeuralVoiceEngine();
+    const origSentence = '• Audio & Reading — Studio clarity.';
+    const boundaries: Array<{ start: number; len?: number }> = [];
+
+    await engine.speak(
+      { text: origSentence, rate: 1.0, volume: 1.0, voiceId: 'Kore' },
+      {
+        onWordBoundary: (start, len) => boundaries.push({ start, len }),
+      }
+    );
+
+    assert.ok(clip);
+    // At t = 0, first spoken word must be 'Audio' (NOT the stripped bullet '•')
+    assert.ok(boundaries.length >= 1);
+    assert.equal(
+      origSentence.slice(boundaries[0].start, boundaries[0].start + (boundaries[0].len ?? 5)),
+      'Audio'
+    );
+
+    // Advance near end -> 'clarity.'
+    (clip as MockAudioInstance).currentTime = 1.85;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const last = boundaries[boundaries.length - 1];
+    assert.equal(
+      origSentence.slice(last.start, last.start + (last.len ?? 8)),
+      'clarity.'
+    );
+    engine.stop();
+  } finally {
+    g.window = origWindow;
+    g.Audio = origAudio;
+    g.fetch = origFetch;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+  }
+});
+
+test('locateSentenceRange and locatePageCharRange map arbitrary sub-word, cross-span, and multi-line ranges directly to PDF coords', () => {
+  const spans: RawTextSpan[] = [
+    { text: 'O\uFB03ce ', x: 60, y: 100, width: 42, height: 14, fontSize: 12, spanIndex: 0 },
+    { text: 'docu-', x: 102, y: 100, width: 34, height: 14, fontSize: 12, spanIndex: 1 },
+    { text: 'ment «alpha» \uFF11\uFF12.', x: 60, y: 120, width: 120, height: 14, fontSize: 12, spanIndex: 2 },
+    { text: 'Second paragraph.', x: 60, y: 180, width: 140, height: 14, fontSize: 12, spanIndex: 3 },
+  ];
+
+  const page = extractPageStructure(2, spans, 600, 800);
+  assert.equal(page.pageNumber, 2);
+  const s1 = page.paragraphs[0].sentences[0];
+  assert.equal(s1.text, 'Office document "alpha" 12.');
+  assert.ok(s1.positionMap && s1.positionMap.length >= 3);
+
+  // Locate substring 'docu' inside de-hyphenated 'document' -> must map to spanIndex 1 on line 1
+  const docuStart = s1.text.indexOf('document');
+  const docuLoc = locateSentenceRange(s1, docuStart, docuStart + 4);
+  assert.equal(docuLoc.rects.length, 1);
+  assert.deepEqual(docuLoc.sourceSpans, [{ spanIndex: 1, start: 0, end: 4 }]);
+
+  // Locate full 'document' across line break -> must produce 2 line rects and spanIndex 1 + 2
+  const fullDocLoc = locateSentenceRange(s1, docuStart, docuStart + 8);
+  assert.equal(fullDocLoc.rects.length, 2);
+  assert.equal(fullDocLoc.sourceSpans.length, 2);
+  assert.equal(fullDocLoc.sourceSpans[0].spanIndex, 1);
+  assert.equal(fullDocLoc.sourceSpans[1].spanIndex, 2);
+
+  // Page-level char range inside PageTextModel.rawText locates second paragraph without string search
+  const s2 = page.paragraphs[1].sentences[0];
+  assert.equal(typeof s2.pageCharStart, 'number');
+  assert.equal(typeof s2.pageCharEnd, 'number');
+  const pageLoc = locatePageCharRange(page, s2.pageCharStart!, s2.pageCharEnd!);
+  assert.equal(pageLoc.pageNumber, 2);
+  assert.deepEqual(pageLoc.sentenceIds, [s2.id]);
+  assert.equal(pageLoc.sourceSpans[0]?.spanIndex, 3);
+});
+
+test('extractPageStructure preserves reading order across 3-column layouts and RTL lines', () => {
+  const spans: RawTextSpan[] = [
+    // Wide top header
+    { text: 'Quarterly Report', x: 180, y: 40, width: 240, height: 18, fontSize: 16, spanIndex: 0 },
+    // Column 1 (left)
+    { text: 'Col1 line1.', x: 40, y: 120, width: 100, height: 12, fontSize: 11, spanIndex: 1 },
+    { text: 'Col1 line2.', x: 40, y: 138, width: 100, height: 12, fontSize: 11, spanIndex: 2 },
+    { text: 'Col1 line3.', x: 40, y: 156, width: 100, height: 12, fontSize: 11, spanIndex: 3 },
+    { text: 'Col1 line4.', x: 40, y: 174, width: 100, height: 12, fontSize: 11, spanIndex: 4 },
+    // Column 2 (middle)
+    { text: 'Col2 line1.', x: 230, y: 120, width: 100, height: 12, fontSize: 11, spanIndex: 5 },
+    { text: 'Col2 line2.', x: 230, y: 138, width: 100, height: 12, fontSize: 11, spanIndex: 6 },
+    { text: 'Col2 line3.', x: 230, y: 156, width: 100, height: 12, fontSize: 11, spanIndex: 7 },
+    { text: 'Col2 line4.', x: 230, y: 174, width: 100, height: 12, fontSize: 11, spanIndex: 8 },
+    // Column 3 (right)
+    { text: 'Col3 line1.', x: 420, y: 120, width: 100, height: 12, fontSize: 11, spanIndex: 9 },
+    { text: 'Col3 line2.', x: 420, y: 138, width: 100, height: 12, fontSize: 11, spanIndex: 10 },
+    { text: 'Col3 line3.', x: 420, y: 156, width: 100, height: 12, fontSize: 11, spanIndex: 11 },
+    { text: 'Col3 line4.', x: 420, y: 174, width: 100, height: 12, fontSize: 11, spanIndex: 12 },
+  ];
+
+  const page = extractPageStructure(1, spans, 600, 800);
+  assert.equal(page.paragraphs[0].text, 'Quarterly Report');
+  const texts = page.paragraphs.map((p) => p.text);
+  const col1Idx = texts.findIndex((t) => t.includes('Col1 line1.'));
+  const col2Idx = texts.findIndex((t) => t.includes('Col2 line1.'));
+  const col3Idx = texts.findIndex((t) => t.includes('Col3 line1.'));
+  assert.ok(col1Idx > 0 && col2Idx > col1Idx && col3Idx > col2Idx);
+
+  const rtlPage = extractPageStructure(
+    1,
+    [
+      { text: 'second', x: 100, y: 120, width: 50, height: 12, fontSize: 11, dir: 'rtl', spanIndex: 0 },
+      { text: 'first', x: 200, y: 120, width: 50, height: 12, fontSize: 11, dir: 'rtl', spanIndex: 1 },
+    ],
+    600,
+    800
+  );
+  assert.equal(rtlPage.paragraphs[0].text, 'first second');
+});
+
+test('SpeechPositionTracker tracks multi-chunk boundaries, omitted charLength, punctuation filtering, and mid-sentence resume', () => {
+  const monitor = new VoiceBoundaryMonitor();
+  const originalText = '• Alpha & Beta, part one; Gamma — Delta final word.';
+
+  const tracker = new SpeechPositionTracker({
+    originalText,
+    sentenceId: 'p1-para-0-s-0',
+    voiceKey: 'test-voice|en-US',
+    maxChunkChars: 30,
+    monitor,
+  });
+
+  assert.ok(tracker.chunks.length >= 2);
+  assert.equal(tracker.getGranularity(), 'sentence');
+
+  // Start chunk 0
+  tracker.handleStart(0);
+  // First word ('Alpha') with omitted charLength -> inferWordLengthAt resolves full word
+  const firstRes = tracker.handleBoundary(0, { name: 'word', charIndex: 0 }, 100);
+  assert.equal(firstRes.granularityChangedTo, 'word');
+  assert.equal(firstRes.position?.wordText, 'Alpha');
+
+  // Second word ('Beta') advances and confirms voice as 'supported'
+  const chunk0 = tracker.chunks[0].text;
+  const betaIdx = chunk0.indexOf('Beta');
+  const betaRes = tracker.handleBoundary(0, { name: 'word', charIndex: betaIdx }, 250);
+  assert.equal(betaRes.position?.wordText, 'Beta');
+  assert.equal(betaRes.position?.sentenceId, 'p1-para-0-s-0');
+
+  // Punctuation / comma tick must be ignored
+  const commaIdx = chunk0.indexOf(',');
+  if (commaIdx >= 0) {
+    const punctRes = tracker.handleBoundary(0, { name: 'word', charIndex: commaIdx, charLength: 1 }, 300);
+    assert.equal(punctRes.position, null);
+  }
+
+  tracker.handleEnd(0);
+  assert.equal(monitor.getCapability('test-voice|en-US'), 'supported');
+
+  // Chunk 1 must maintain exact offsets back to originalText ('Delta', 'word')
+  tracker.handleStart(1);
+  const chunk1 = tracker.chunks[1].text;
+  const deltaIdx = chunk1.indexOf('Delta');
+  if (deltaIdx >= 0) {
+    const deltaRes = tracker.handleBoundary(1, { name: 'word', charIndex: deltaIdx }, 650);
+    assert.equal(deltaRes.position?.wordText, 'Delta');
+  }
+
+  // Mid-sentence resume from 'Gamma' offset starts cleanly at 'Gamma'
+  const gammaStart = originalText.indexOf('Gamma');
+  const resumed = new SpeechPositionTracker({
+    originalText,
+    sentenceId: 'p1-para-0-s-0',
+    voiceKey: 'test-voice|en-US',
+    startCharOffset: gammaStart,
+    monitor,
+  });
+  assert.ok(resumed.chunks[0].text.startsWith('Gamma'));
+  resumed.handleStart(0);
+  const resumedHit = resumed.handleBoundary(0, { name: 'word', charIndex: 0 }, 100);
+  assert.equal(resumedHit.position?.wordText, 'Gamma');
+});
+
+test('VoiceBoundaryMonitor detects dummy-zero-only and end-burst voices as unsupported', () => {
+  const monitor = new VoiceBoundaryMonitor();
+  assert.equal(inferWordLengthAt('Hello, world.', 0), 5);
+
+  // Voice A emits only charIndex: 0 on a 5-word chunk -> marked unsupported on completion, reverts to sentence-level
+  const trackerA = new SpeechPositionTracker({
+    originalText: 'One two three four five.',
+    voiceKey: 'dummy-zero|en-US',
+    monitor,
+  });
+  trackerA.handleStart(0);
+  trackerA.handleBoundary(0, { name: 'word', charIndex: 0 }, 100);
+  trackerA.handleEnd(0);
+  assert.equal(monitor.getCapability('dummy-zero|en-US'), 'unsupported');
+  assert.equal(trackerA.getGranularity(), 'sentence');
+
+  // Voice B dumps all boundaries in 4ms right before onend -> marked unsupported
+  const trackerB = new SpeechPositionTracker({
+    originalText: 'One two three four five.',
+    voiceKey: 'burst-voice|en-US',
+    monitor,
+  });
+  trackerB.handleStart(0);
+  trackerB.handleBoundary(0, { name: 'word', charIndex: 0 }, 900);
+  trackerB.handleBoundary(0, { name: 'word', charIndex: 4 }, 901);
+  trackerB.handleBoundary(0, { name: 'word', charIndex: 8 }, 902);
+  trackerB.handleEnd(0);
+  assert.equal(monitor.getCapability('burst-voice|en-US'), 'unsupported');
+});
+
+test('End-to-end speech position tracking resolves exact multi-line/multi-span PDF highlight rects and sentence fallback', () => {
+  const spans: RawTextSpan[] = [
+    { text: 'First line ', x: 60, y: 100, width: 70, height: 14, fontSize: 12, spanIndex: 0 },
+    { text: 'compre-', x: 130, y: 100, width: 52, height: 14, fontSize: 12, spanIndex: 1 },
+    { text: 'hension ', x: 60, y: 120, width: 54, height: 14, fontSize: 12, spanIndex: 2 },
+    { text: 'test.', x: 114, y: 120, width: 32, height: 14, fontSize: 12, spanIndex: 3 },
+    { text: 'Second unrelated sentence.', x: 60, y: 150, width: 160, height: 14, fontSize: 12, spanIndex: 4 },
+  ];
+
+  const page = extractPageStructure(1, spans, 600, 800);
+  const s1 = page.sentences[0];
+  const s2 = page.sentences[1];
+  assert.equal(s1.text, 'First line comprehension test.');
+  assert.equal(s1.rects.length, 2); // Multi-line sentence highlight covers both lines
+
+  const monitor = new VoiceBoundaryMonitor();
+  const tracker = new SpeechPositionTracker({
+    originalText: s1.text,
+    sentenceId: s1.id,
+    voiceKey: 'accurate-voice|en-US',
+    monitor,
+  });
+  tracker.handleStart(0);
+
+  // Spoken boundary on 'comprehension' maps to BOTH line rects (spanIndex 1 & 2) without touching s2
+  const compIdx = tracker.chunks[0].text.indexOf('comprehension');
+  const { position } = tracker.handleBoundary(0, { name: 'word', charIndex: compIdx }, 200);
+  assert.ok(position);
+  const matchedWord = findWordBoxByCharIndex(
+    s1.words,
+    position.originalStart,
+    position.originalEnd - position.originalStart
+  );
+  assert.ok(matchedWord);
+  const located = locateSentenceRange(s1, matchedWord.startChar, matchedWord.endChar);
+  assert.equal(located.rects.length, 2);
+  assert.deepEqual(
+    located.sourceSpans.map((sp) => sp.spanIndex),
+    [1, 2]
+  );
+  // Must never overlap second sentence's vertical position
+  assert.ok(located.rects.every((r) => r.y + r.h < s2.rects[0].y));
+});
+
+test('WordHighlightStore batches rapid updates via requestAnimationFrame, deduplicates identical ranges, and clears cleanly', () => {
+  const g = globalThis as Record<string, unknown>;
+  const origRaf = g.requestAnimationFrame;
+  const origCancelRaf = g.cancelAnimationFrame;
+
+  const queuedFrames = new Map<number, FrameRequestCallback>();
+  let nextRafId = 1;
+  g.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    const id = nextRafId++;
+    queuedFrames.set(id, cb);
+    return id;
+  };
+  g.cancelAnimationFrame = (id: number) => {
+    queuedFrames.delete(id);
+  };
+
+  try {
+    const store = new WordHighlightStore();
+    let notifications = 0;
+    const unsub = store.subscribe(() => {
+      notifications++;
+    });
+
+    const rect1 = [{ x: 0.1, y: 0.2, w: 0.05, h: 0.02 }];
+    const rect2 = [{ x: 0.2, y: 0.2, w: 0.06, h: 0.02 }];
+
+    // Two rapid updates in the same animation frame coalesce into 1 emission
+    store.schedule({
+      sentenceId: 's1',
+      pageNumber: 1,
+      rects: rect1,
+      sourceSpans: null,
+      range: { startChar: 0, endChar: 4 },
+    });
+    store.schedule({
+      sentenceId: 's1',
+      pageNumber: 1,
+      rects: rect2,
+      sourceSpans: null,
+      range: { startChar: 5, endChar: 10 },
+    });
+    assert.equal(notifications, 0);
+    assert.equal(queuedFrames.size, 1);
+
+    // Flush frame
+    for (const [id, cb] of [...queuedFrames.entries()]) {
+      queuedFrames.delete(id);
+      cb(16);
+    }
+    assert.equal(notifications, 1);
+    assert.deepEqual(store.getSnapshot().range, { startChar: 5, endChar: 10 });
+
+    // Scheduling identical snapshot must not emit duplicate React update
+    store.schedule({
+      sentenceId: 's1',
+      pageNumber: 1,
+      rects: rect2,
+      sourceSpans: null,
+      range: { startChar: 5, endChar: 10 },
+    });
+    for (const [id, cb] of [...queuedFrames.entries()]) {
+      queuedFrames.delete(id);
+      cb(32);
+    }
+    assert.equal(notifications, 1);
+
+    // Scheduling then calling clearImmediate cancels pending frame
+    store.schedule({
+      sentenceId: 's1',
+      pageNumber: 1,
+      rects: rect1,
+      sourceSpans: null,
+      range: { startChar: 0, endChar: 4 },
+    });
+    assert.equal(queuedFrames.size, 1);
+    store.clearImmediate();
+    assert.equal(queuedFrames.size, 0);
+    assert.equal(store.getSnapshot().sentenceId, null);
+    assert.equal(notifications, 2);
+
+    unsub();
+  } finally {
+    g.requestAnimationFrame = origRaf;
+    g.cancelAnimationFrame = origCancelRaf;
+  }
+});
+
+test('Large 450-page PDF extraction, queue construction, range lookup, and render window stay fast and bounded', () => {
+  const startMs = performance.now();
+  const pageCount = 450;
+  const pages = [];
+
+  for (let p = 1; p <= pageCount; p++) {
+    const spans: RawTextSpan[] = [
+      { text: 'Running Monograph Header', x: 60, y: 24, width: 200, height: 12, fontSize: 10, spanIndex: 0 },
+      { text: `Section ${p} introduces acoustic tracking across large PDFs. Synchronized highlights stay locked at any zoom.`, x: 60, y: 120, width: 460, height: 14, fontSize: 12, spanIndex: 1 },
+      { text: `Paragraph two on page ${p} continues smoothly across lines. Every word maps cleanly back to coordinates.`, x: 60, y: 160, width: 460, height: 14, fontSize: 12, spanIndex: 2 },
+      { text: `Page ${p}`, x: 280, y: 760, width: 48, height: 10, fontSize: 9, spanIndex: 3 },
+    ];
+    pages.push(extractPageStructure(p, spans, 612, 792));
+  }
+
+  markHeadersAndFooters(pages);
+  const queue = buildReadingQueue(pages);
+  const elapsedMs = performance.now() - startMs;
+
+  assert.equal(pages.length, 450);
+  assert.equal(queue.length, 450 * 4);
+  assert.ok(elapsedMs < 2000, `Expected 450-page pipeline under 2000ms, got ${elapsedMs.toFixed(1)}ms`);
+
+  // Verify bounded render window only activates <= 5 pages around currentPage
+  let activeWindowPages = 0;
+  for (let p = 1; p <= pageCount; p++) {
+    if (shouldRenderPdfPage(p, 225, pageCount, 2)) activeWindowPages++;
+  }
+  assert.equal(activeWindowPages, 5);
+
+  // Direct range lookup on page 449 works immediately without string search
+  const s = pages[448].sentences[1];
+  const loc = locateSentenceRange(s, 0, 12);
+  assert.ok(loc.rects.length >= 1);
 });
 
 

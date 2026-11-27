@@ -5,12 +5,18 @@ import type {
   ParagraphItem,
   RawTextSpan,
   SentenceItem,
+  SourceSpanSlice,
+  TextPositionSegment,
   WordBox,
 } from '../types';
+import { normalizePdfSpanText } from './textNormalization';
 
 interface PositionedChar {
   char: string;
   rect: NormalizedRect;
+  spanIndex?: number;
+  sourceStart?: number;
+  sourceEnd?: number;
 }
 
 interface TextLine {
@@ -68,55 +74,242 @@ function clamp01(value: number): number {
   return Math.max(0, Math.min(1, value));
 }
 
-/**
- * Detect whether a page uses a clean 2-column layout by checking if a vertical gutter
- * around the horizontal center cleanly separates left and right text spans.
- */
-function assignColumns(spans: RawTextSpan[], pageWidth: number): Map<RawTextSpan, number> {
-  const columnMap = new Map<RawTextSpan, number>();
-  if (spans.length < 12 || pageWidth <= 0) {
-    for (const s of spans) columnMap.set(s, 0);
-    return columnMap;
+function estimateCharWidthWeight(ch: string): number {
+  if (ch === ' ') return 0.55;
+  if ('ilIjtfr1.,:;|\'`!'.includes(ch)) return 0.52;
+  if ('mwMW@%&—'.includes(ch)) return 1.42;
+  if (/[A-Z0-9]/.test(ch)) return 1.08;
+  return 0.95;
+}
+
+function computeRawCharRects(
+  span: RawTextSpan,
+  pageWidth: number,
+  pageHeight: number
+): NormalizedRect[] {
+  const rawLen = span.text.length;
+  if (rawLen === 0) return [];
+
+  const weights: number[] = [];
+  let totalWeight = 0;
+  for (let i = 0; i < rawLen; i++) {
+    const w = estimateCharWidthWeight(span.text[i]);
+    weights.push(w);
+    totalWeight += w;
   }
+  if (totalWeight <= 0) totalWeight = rawLen;
 
-  const centerMin = pageWidth * 0.44;
-  const centerMax = pageWidth * 0.56;
-  let leftCount = 0;
-  let rightCount = 0;
-  let crossingCenter = 0;
+  const angle = span.angle ?? 0;
+  const isRotated =
+    Math.abs(angle) >= 0.05 &&
+    typeof span.originX === 'number' &&
+    typeof span.originY === 'number' &&
+    typeof span.advanceWidth === 'number';
 
-  for (const s of spans) {
-    const startX = s.x;
-    const endX = s.x + s.width;
-    if (endX <= centerMax && startX < centerMin) {
-      leftCount++;
-    } else if (startX >= centerMin && endX > centerMax) {
-      rightCount++;
-    } else if (startX < centerMin && endX > centerMax && s.width > pageWidth * 0.25) {
-      crossingCenter++;
+  const rects: NormalizedRect[] = [];
+  let accWeight = 0;
+
+  if (isRotated) {
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const advance = span.advanceWidth!;
+    const ascent = span.fontSize * 0.88;
+    const descent = span.fontSize * 0.25;
+    const ox = span.originX!;
+    const oy = span.originY!;
+
+    for (let i = 0; i < rawLen; i++) {
+      const s0 = (accWeight / totalWeight) * advance;
+      accWeight += weights[i];
+      const s1 = (accWeight / totalWeight) * advance;
+
+      // Project the 4 corners of the rotated character cell into viewport coordinates
+      const ptsX = [
+        ox + s0 * cos + ascent * sin,
+        ox + s1 * cos + ascent * sin,
+        ox + s0 * cos - descent * sin,
+        ox + s1 * cos - descent * sin,
+      ];
+      const ptsY = [
+        oy + s0 * sin - ascent * cos,
+        oy + s1 * sin - ascent * cos,
+        oy + s0 * sin + descent * cos,
+        oy + s1 * sin + descent * cos,
+      ];
+      const minX = Math.min(...ptsX);
+      const maxX = Math.max(...ptsX);
+      const minY = Math.min(...ptsY);
+      const maxY = Math.max(...ptsY);
+
+      rects.push({
+        x: clamp01(minX / pageWidth),
+        y: clamp01(minY / pageHeight),
+        w: clamp01(Math.max(1, maxX - minX) / pageWidth),
+        h: clamp01(Math.max(1, maxY - minY) / pageHeight),
+      });
     }
+    return rects;
   }
 
-  const isTwoColumn =
-    leftCount >= 6 &&
-    rightCount >= 6 &&
-    crossingCenter <= Math.max(2, Math.floor((leftCount + rightCount) * 0.08));
-
-  if (!isTwoColumn) {
-    for (const s of spans) columnMap.set(s, 0);
-    return columnMap;
+  for (let i = 0; i < rawLen; i++) {
+    const startFrac = accWeight / totalWeight;
+    accWeight += weights[i];
+    const endFrac = accWeight / totalWeight;
+    const x0 = span.x + startFrac * span.width;
+    const wPx = Math.max(0.5, (endFrac - startFrac) * span.width);
+    rects.push({
+      x: clamp01(x0 / pageWidth),
+      y: clamp01(span.y / pageHeight),
+      w: clamp01(wPx / pageWidth),
+      h: clamp01(span.height / pageHeight),
+    });
   }
+  return rects;
+}
 
-  const mid = pageWidth * 0.5;
-  for (const s of spans) {
-    const spanCenter = s.x + s.width / 2;
-    if (s.x < centerMin && s.x + s.width > centerMax) {
-      // Wide header/footer spanning both columns
-      columnMap.set(s, s.y < pageWidth * 0.22 ? -1 : 2);
+function unionRects(rects: NormalizedRect[]): NormalizedRect {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const r of rects) {
+    minX = Math.min(minX, r.x);
+    minY = Math.min(minY, r.y);
+    maxX = Math.max(maxX, r.x + r.w);
+    maxY = Math.max(maxY, r.y + r.h);
+  }
+  if (!Number.isFinite(minX)) {
+    return { x: 0, y: 0, w: 0, h: 0 };
+  }
+  return {
+    x: clamp01(minX),
+    y: clamp01(minY),
+    w: clamp01(maxX - minX),
+    h: clamp01(maxY - minY),
+  };
+}
+
+function buildSourceSpansFromChars(chars: readonly PositionedChar[]): SourceSpanSlice[] {
+  const slices: SourceSpanSlice[] = [];
+  for (const c of chars) {
+    if (typeof c.spanIndex !== 'number' || typeof c.sourceStart !== 'number' || typeof c.sourceEnd !== 'number') {
+      continue;
+    }
+    const last = slices[slices.length - 1];
+    if (last && last.spanIndex === c.spanIndex && c.sourceStart <= last.end) {
+      last.end = Math.max(last.end, c.sourceEnd);
     } else {
-      columnMap.set(s, spanCenter < mid ? 0 : 1);
+      slices.push({
+        spanIndex: c.spanIndex,
+        start: c.sourceStart,
+        end: c.sourceEnd,
+      });
     }
   }
+  return slices;
+}
+
+/**
+ * Detect multi-column layouts (2-column, 3-column, or asymmetric sidebar layouts) by finding
+ * vertical whitespace gutters that cleanly separate columns in the main body band.
+ */
+function assignColumns(
+  spans: RawTextSpan[],
+  pageWidth: number,
+  pageHeight: number
+): Map<RawTextSpan, number> {
+  const columnMap = new Map<RawTextSpan, number>();
+  if (spans.length < 10 || pageWidth <= 0 || pageHeight <= 0) {
+    for (const s of spans) columnMap.set(s, 0);
+    return columnMap;
+  }
+
+  const BINS = 50;
+  const binOccupied = new Array<number>(BINS).fill(0);
+  const bodySpans = spans.filter((s) => {
+    const midY = s.y + s.height / 2;
+    return (
+      s.width < pageWidth * 0.45 &&
+      midY >= pageHeight * 0.08 &&
+      midY <= pageHeight * 0.92
+    );
+  });
+
+  if (bodySpans.length < 10) {
+    for (const s of spans) columnMap.set(s, 0);
+    return columnMap;
+  }
+
+  for (const s of bodySpans) {
+    const b0 = Math.max(0, Math.min(BINS - 1, Math.floor((s.x / pageWidth) * BINS)));
+    const b1 = Math.max(b0, Math.min(BINS - 1, Math.floor(((s.x + s.width) / pageWidth) * BINS)));
+    for (let b = b0; b <= b1; b++) {
+      binOccupied[b]++;
+    }
+  }
+
+  // Find interior empty/near-empty gutter runs (>= 2 bins wide, inside 18%..82% of page width)
+  const minBin = Math.floor(BINS * 0.18);
+  const maxBin = Math.ceil(BINS * 0.82);
+  const gutterCenters: number[] = [];
+  let runStart = -1;
+
+  for (let b = minBin; b <= maxBin; b++) {
+    if (binOccupied[b] === 0) {
+      if (runStart === -1) runStart = b;
+    } else {
+      if (runStart !== -1 && b - runStart >= 2) {
+        gutterCenters.push(((runStart + b) / 2 / BINS) * pageWidth);
+      }
+      runStart = -1;
+    }
+  }
+  if (runStart !== -1 && maxBin + 1 - runStart >= 2) {
+    gutterCenters.push(((runStart + maxBin + 1) / 2 / BINS) * pageWidth);
+  }
+
+  if (gutterCenters.length === 0) {
+    for (const s of spans) columnMap.set(s, 0);
+    return columnMap;
+  }
+
+  // Validate each candidate gutter separates >= 4 spans on each side with <= 8% wide crossings
+  const validGutters: number[] = [];
+  for (const gX of gutterCenters) {
+    const tol = pageWidth * 0.02;
+    let left = 0;
+    let right = 0;
+    let crossing = 0;
+    for (const s of spans) {
+      if (s.x + s.width <= gX + tol) left++;
+      else if (s.x >= gX - tol) right++;
+      else if (s.width > pageWidth * 0.22) crossing++;
+    }
+    if (left >= 4 && right >= 4 && crossing <= Math.max(2, Math.floor((left + right) * 0.08))) {
+      validGutters.push(gX);
+    }
+  }
+
+  if (validGutters.length === 0) {
+    for (const s of spans) columnMap.set(s, 0);
+    return columnMap;
+  }
+
+  const numCols = validGutters.length + 1;
+  for (const s of spans) {
+    const crossesGutter = validGutters.some((gX) => s.x < gX - pageWidth * 0.02 && s.x + s.width > gX + pageWidth * 0.02);
+    if (crossesGutter && s.width > pageWidth * 0.25) {
+      columnMap.set(s, s.y < pageHeight * 0.25 ? -1 : numCols);
+      continue;
+    }
+    const center = s.x + s.width / 2;
+    let colIdx = 0;
+    while (colIdx < validGutters.length && center >= validGutters[colIdx]) {
+      colIdx++;
+    }
+    columnMap.set(s, colIdx);
+  }
+
   return columnMap;
 }
 
@@ -130,7 +323,7 @@ function buildLinesFromSpans(
     return [];
   }
 
-  const colMap = assignColumns(cleanSpans, pageWidth);
+  const colMap = assignColumns(cleanSpans, pageWidth, pageHeight);
   const buckets = new Map<number, RawTextSpan[]>();
   for (const s of cleanSpans) {
     const col = colMap.get(s) ?? 0;
@@ -144,7 +337,7 @@ function buildLinesFromSpans(
 
   for (const col of orderedCols) {
     const colSpans = buckets.get(col)!;
-    // Sort top-to-bottom first, then left-to-right
+    // Sort top-to-bottom first, then horizontal reading order
     colSpans.sort((a, b) => {
       const yDiff = a.y - b.y;
       const tol = Math.max(2, Math.min(a.height, b.height) * 0.45);
@@ -162,10 +355,12 @@ function buildLinesFromSpans(
         continue;
       }
       const ref = lastGroup[0];
+      const prev = lastGroup[lastGroup.length - 1];
       const refMid = ref.y + ref.height / 2;
       const spanMid = span.y + span.height / 2;
       const tol = Math.max(3, Math.max(ref.height, span.height) * 0.5);
-      if (Math.abs(refMid - spanMid) <= tol) {
+      const wrappedAfterEOL = Boolean(prev.hasEOL) && span.x < prev.x;
+      if (!wrappedAfterEOL && Math.abs(refMid - spanMid) <= tol) {
         lastGroup.push(span);
       } else {
         grouped.push([span]);
@@ -173,7 +368,9 @@ function buildLinesFromSpans(
     }
 
     for (const group of grouped) {
-      group.sort((a, b) => a.x - b.x);
+      const rtlCount = group.filter((s) => s.dir === 'rtl').length;
+      const isRtlLine = rtlCount > group.length / 2;
+      group.sort((a, b) => (isRtlLine ? b.x - a.x : a.x - b.x));
       let lineText = '';
       const chars: PositionedChar[] = [];
       let yTop = Infinity;
@@ -186,10 +383,21 @@ function buildLinesFromSpans(
       for (let i = 0; i < group.length; i++) {
         const span = group[i];
         const prev = i > 0 ? group[i - 1] : null;
-        const normalizedStr = span.text.replace(/\u00a0/g, ' ').replace(/\s+/g, ' ');
-        const trimmedStart = i === 0 ? normalizedStr.trimStart() : normalizedStr;
-        const spanStr = i === group.length - 1 ? trimmedStart.trimEnd() : trimmedStart;
-        if (!spanStr) continue;
+        const rawCharRects = computeRawCharRects(span, pageWidth, pageHeight);
+        const normalized = normalizePdfSpanText(span.text);
+        if (!normalized.text) continue;
+
+        let startOffset = 0;
+        let endOffset = normalized.text.length;
+        if (i === 0) {
+          while (startOffset < endOffset && normalized.text[startOffset] === ' ') startOffset++;
+        }
+        if (i === group.length - 1) {
+          while (endOffset > startOffset && normalized.text[endOffset - 1] === ' ') endOffset--;
+        }
+        if (startOffset >= endOffset) continue;
+
+        const spanStr = normalized.text.slice(startOffset, endOffset);
 
         yTop = Math.min(yTop, span.y);
         yBottom = Math.max(yBottom, span.y + span.height);
@@ -199,13 +407,20 @@ function buildLinesFromSpans(
         weightTotal += spanStr.length;
 
         if (prev && lineText.length > 0) {
-          const gap = span.x - (prev.x + prev.width);
-          const spaceThreshold = Math.max(1.5, span.fontSize * 0.16);
+          const gap = isRtlLine
+            ? prev.x - (span.x + span.width)
+            : span.x - (prev.x + prev.width);
+          const avgCharW = span.width / Math.max(1, span.text.length);
+          const spaceThreshold = Math.max(
+            1.5,
+            Math.min(span.fontSize * 0.28, Math.max(span.fontSize * 0.14, avgCharW * 0.42))
+          );
           const needsSpace =
             !lineText.endsWith(' ') && !spanStr.startsWith(' ') && gap > spaceThreshold;
           if (needsSpace) {
+            const spaceX = isRtlLine ? span.x + span.width : prev.x + prev.width;
             const spaceRect: NormalizedRect = {
-              x: clamp01((prev.x + prev.width) / pageWidth),
+              x: clamp01(spaceX / pageWidth),
               y: clamp01(span.y / pageHeight),
               w: clamp01(Math.max(1, gap) / pageWidth),
               h: clamp01(span.height / pageHeight),
@@ -215,20 +430,26 @@ function buildLinesFromSpans(
           }
         }
 
-        const charCount = spanStr.length;
-        const charW = charCount > 0 ? span.width / charCount : 0;
-        for (let c = 0; c < charCount; c++) {
-          const ch = spanStr[c];
+        for (let c = startOffset; c < endOffset; c++) {
+          const ch = normalized.text[c];
           // Collapse duplicate spaces across adjacent spans
           if (ch === ' ' && lineText.endsWith(' ')) continue;
-          const rect: NormalizedRect = {
-            x: clamp01((span.x + c * charW) / pageWidth),
+          const srcRange = normalized.sourceRanges[c];
+          const rectSlice = rawCharRects.slice(srcRange.start, srcRange.end);
+          const rect = rectSlice.length > 0 ? unionRects(rectSlice) : {
+            x: clamp01(span.x / pageWidth),
             y: clamp01(span.y / pageHeight),
-            w: clamp01(Math.max(0.5, charW) / pageWidth),
+            w: clamp01(span.width / pageWidth),
             h: clamp01(span.height / pageHeight),
           };
           lineText += ch;
-          chars.push({ char: ch, rect });
+          chars.push({
+            char: ch,
+            rect,
+            spanIndex: span.spanIndex,
+            sourceStart: srcRange.start,
+            sourceEnd: srcRange.end,
+          });
         }
       }
 
@@ -251,7 +472,7 @@ function buildLinesFromSpans(
   return allLines;
 }
 
-function mergeRectsByLine(rects: NormalizedRect[]): NormalizedRect[] {
+export function mergeRectsByLine(rects: NormalizedRect[]): NormalizedRect[] {
   if (rects.length === 0) return [];
   const lineGroups: NormalizedRect[][] = [];
 
@@ -377,6 +598,177 @@ export function splitSentenceRanges(text: string): Array<{ start: number; end: n
   return ranges;
 }
 
+function buildPositionMapFromChars(
+  sentenceText: string,
+  sentenceChars: readonly PositionedChar[]
+): TextPositionSegment[] {
+  const segments: TextPositionSegment[] = [];
+  const len = Math.min(sentenceText.length, sentenceChars.length);
+  let i = 0;
+
+  while (i < len) {
+    if (/\s/.test(sentenceText[i])) {
+      i++;
+      continue;
+    }
+
+    const first = sentenceChars[i];
+    const segSpanIndex = first.spanIndex;
+    const firstMidY = first.rect.y + first.rect.h / 2;
+    const lineTol = Math.max(0.004, first.rect.h * 0.65);
+
+    let end = i + 1;
+    let sourceEnd = first.sourceEnd;
+    const rects: NormalizedRect[] = [first.rect];
+
+    while (end < len && !/\s/.test(sentenceText[end])) {
+      const ch = sentenceChars[end];
+      const chMidY = ch.rect.y + ch.rect.h / 2;
+      const sameSpan = ch.spanIndex === segSpanIndex;
+      const sameLine = Math.abs(chMidY - firstMidY) <= lineTol;
+      if (!sameSpan || !sameLine) break;
+      rects.push(ch.rect);
+      if (typeof ch.sourceEnd === 'number') {
+        sourceEnd = typeof sourceEnd === 'number' ? Math.max(sourceEnd, ch.sourceEnd) : ch.sourceEnd;
+      }
+      end++;
+    }
+
+    segments.push({
+      normStart: i,
+      normEnd: end,
+      rect: unionRects(rects),
+      ...(typeof segSpanIndex === 'number' ? { spanIndex: segSpanIndex } : {}),
+      ...(typeof first.sourceStart === 'number' ? { sourceStart: first.sourceStart } : {}),
+      ...(typeof sourceEnd === 'number' ? { sourceEnd } : {}),
+    });
+
+    i = end;
+  }
+
+  return segments;
+}
+
+/**
+ * Locate ANY extracted character range [startChar, endChar) inside a SentenceItem
+ * directly to normalized page rectangles and PDF.js source span slices without string search.
+ */
+export function locateSentenceRange(
+  sentence: SentenceItem,
+  startChar: number,
+  endChar: number
+): { rects: NormalizedRect[]; sourceSpans: SourceSpanSlice[] } {
+  const safeStart = Math.max(0, Math.min(startChar, sentence.text.length));
+  const safeEnd = Math.max(safeStart, Math.min(endChar, sentence.text.length));
+  if (safeEnd <= safeStart) {
+    return { rects: [], sourceSpans: [] };
+  }
+
+  const map = sentence.positionMap;
+  if (map && map.length > 0) {
+    const rects: NormalizedRect[] = [];
+    const sourceSpans: SourceSpanSlice[] = [];
+
+    for (const seg of map) {
+      const ovStart = Math.max(safeStart, seg.normStart);
+      const ovEnd = Math.min(safeEnd, seg.normEnd);
+      if (ovEnd <= ovStart) continue;
+
+      const segLen = Math.max(1, seg.normEnd - seg.normStart);
+      if (ovStart === seg.normStart && ovEnd === seg.normEnd) {
+        rects.push(seg.rect);
+        if (
+          typeof seg.spanIndex === 'number' &&
+          typeof seg.sourceStart === 'number' &&
+          typeof seg.sourceEnd === 'number'
+        ) {
+          sourceSpans.push({ spanIndex: seg.spanIndex, start: seg.sourceStart, end: seg.sourceEnd });
+        }
+      } else {
+        const f0 = (ovStart - seg.normStart) / segLen;
+        const f1 = (ovEnd - seg.normStart) / segLen;
+        rects.push({
+          x: clamp01(seg.rect.x + f0 * seg.rect.w),
+          y: seg.rect.y,
+          w: clamp01(Math.max(0.001, (f1 - f0) * seg.rect.w)),
+          h: seg.rect.h,
+        });
+        if (
+          typeof seg.spanIndex === 'number' &&
+          typeof seg.sourceStart === 'number' &&
+          typeof seg.sourceEnd === 'number'
+        ) {
+          const srcLen = Math.max(1, seg.sourceEnd - seg.sourceStart);
+          const s0 = seg.sourceStart + Math.floor(f0 * srcLen);
+          const s1 = Math.max(s0 + 1, seg.sourceStart + Math.ceil(f1 * srcLen));
+          sourceSpans.push({
+            spanIndex: seg.spanIndex,
+            start: s0,
+            end: Math.min(seg.sourceEnd, s1),
+          });
+        }
+      }
+    }
+
+    if (rects.length > 0) {
+      // Coalesce contiguous sourceSpan slices
+      const mergedSpans: SourceSpanSlice[] = [];
+      for (const s of sourceSpans) {
+        const last = mergedSpans[mergedSpans.length - 1];
+        if (last && last.spanIndex === s.spanIndex && s.start <= last.end) {
+          last.end = Math.max(last.end, s.end);
+        } else {
+          mergedSpans.push({ ...s });
+        }
+      }
+      return { rects: mergeRectsByLine(rects), sourceSpans: mergedSpans };
+    }
+  }
+
+  // Fallback to overlapping WordBox rects when positionMap is absent (e.g. legacy cached models)
+  const matchingWords = sentence.words.filter((w) => w.endChar > safeStart && w.startChar < safeEnd);
+  if (matchingWords.length > 0) {
+    const rects = matchingWords.flatMap((w) => (w.rects && w.rects.length > 0 ? w.rects : [w.rect]));
+    const sourceSpans = matchingWords.flatMap((w) => w.sourceSpans ?? []);
+    return { rects: mergeRectsByLine(rects), sourceSpans };
+  }
+
+  return { rects: sentence.rects, sourceSpans: sentence.sourceSpans ?? [] };
+}
+
+/**
+ * Locate any page-level character range [pageCharStart, pageCharEnd) inside PageTextModel.rawText
+ * directly to its PDF page rects and source spans without string searching.
+ */
+export function locatePageCharRange(
+  pageModel: PageTextModel,
+  pageCharStart: number,
+  pageCharEnd: number
+): { pageNumber: number; rects: NormalizedRect[]; sourceSpans: SourceSpanSlice[]; sentenceIds: string[] } {
+  const rects: NormalizedRect[] = [];
+  const sourceSpans: SourceSpanSlice[] = [];
+  const sentenceIds: string[] = [];
+
+  for (const s of pageModel.sentences) {
+    if (typeof s.pageCharStart !== 'number' || typeof s.pageCharEnd !== 'number') continue;
+    const ovStart = Math.max(pageCharStart, s.pageCharStart);
+    const ovEnd = Math.min(pageCharEnd, s.pageCharEnd);
+    if (ovEnd <= ovStart) continue;
+
+    const local = locateSentenceRange(s, ovStart - s.pageCharStart, ovEnd - s.pageCharStart);
+    rects.push(...local.rects);
+    sourceSpans.push(...local.sourceSpans);
+    sentenceIds.push(s.id);
+  }
+
+  return {
+    pageNumber: pageModel.pageNumber,
+    rects: mergeRectsByLine(rects),
+    sourceSpans,
+    sentenceIds,
+  };
+}
+
 function buildWordsForSentence(sentenceText: string, sentenceChars: PositionedChar[]): WordBox[] {
   const words: WordBox[] = [];
   const wordRegex = /\S+/g;
@@ -385,18 +777,139 @@ function buildWordsForSentence(sentenceText: string, sentenceChars: PositionedCh
   while ((match = wordRegex.exec(sentenceText)) !== null) {
     const startChar = match.index;
     const endChar = startChar + match[0].length;
-    const charRects = sentenceChars.slice(startChar, endChar).map((c) => c.rect);
+    const sliceChars = sentenceChars.slice(startChar, endChar);
+    const charRects = sliceChars.map((c) => c.rect);
     const merged = mergeRectsByLine(charRects);
     if (merged.length > 0) {
+      const sourceSpans = buildSourceSpansFromChars(sliceChars);
       words.push({
         text: match[0],
         startChar,
         endChar,
         rect: merged[0],
+        rects: merged,
+        ...(sourceSpans.length > 0 ? { sourceSpans } : {}),
       });
     }
   }
   return words;
+}
+
+export interface PdfTextItemLike {
+  str: string;
+  dir?: string;
+  transform: number[];
+  width: number;
+  height: number;
+  fontName: string;
+  hasEOL?: boolean;
+}
+
+export interface PdfTextStyleLike {
+  ascent?: number;
+  vertical?: boolean;
+}
+
+/**
+ * Convert raw PDF.js `getTextContent()` items and viewport transforms into ordered
+ * `RawTextSpan[]` while preserving `spanIndex` 1-to-1 with `TextLayer.textDivs`.
+ */
+export function buildSpansFromPdfTextContent(
+  items: ReadonlyArray<PdfTextItemLike | Record<string, unknown>>,
+  styles: Record<string, PdfTextStyleLike | undefined> | undefined,
+  viewportTransform: number[],
+  viewportScale: number,
+  multiplyTransform: (m1: number[], m2: number[]) => number[]
+): RawTextSpan[] {
+  const spans: RawTextSpan[] = [];
+  let textItemIdx = 0;
+
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object' || !('str' in rawItem)) continue;
+    const item = rawItem as PdfTextItemLike;
+    const currentSpanIndex = textItemIdx++;
+
+    if (!item.str) {
+      if (item.hasEOL && spans.length > 0) {
+        spans[spans.length - 1].hasEOL = true;
+      }
+      continue;
+    }
+
+    const tx = multiplyTransform(viewportTransform, item.transform);
+    const style = styles?.[item.fontName];
+    let angle = Math.atan2(tx[1], tx[0]);
+    if (style?.vertical) {
+      angle += Math.PI / 2;
+    }
+
+    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
+    const rawAdvance = style?.vertical ? item.height : item.width;
+    const advanceWidth =
+      Math.abs(rawAdvance * viewportScale) ||
+      Math.max(fontHeight * 0.5, item.str.length * fontHeight * 0.45);
+    const ascentRatio =
+      style && typeof style.ascent === 'number' && style.ascent > 0 && style.ascent <= 1.2
+        ? style.ascent
+        : 0.88;
+    const ascent = fontHeight * ascentRatio;
+    const descent = fontHeight * 0.25;
+
+    let x: number;
+    let y: number;
+    let width: number;
+    let height: number;
+
+    if (Math.abs(angle) < 0.05) {
+      x = tx[4];
+      y = tx[5] - ascent;
+      width = advanceWidth;
+      height = Math.max(5, ascent + descent);
+    } else {
+      const cos = Math.cos(angle);
+      const sin = Math.sin(angle);
+      const ox = tx[4];
+      const oy = tx[5];
+      const ptsX = [
+        ox + ascent * sin,
+        ox + advanceWidth * cos + ascent * sin,
+        ox - descent * sin,
+        ox + advanceWidth * cos - descent * sin,
+      ];
+      const ptsY = [
+        oy - ascent * cos,
+        oy + advanceWidth * sin - ascent * cos,
+        oy + descent * cos,
+        oy + advanceWidth * sin + descent * cos,
+      ];
+      const minX = Math.min(...ptsX);
+      const maxX = Math.max(...ptsX);
+      const minY = Math.min(...ptsY);
+      const maxY = Math.max(...ptsY);
+      x = minX;
+      y = minY;
+      width = Math.max(4, maxX - minX);
+      height = Math.max(4, maxY - minY);
+    }
+
+    spans.push({
+      text: item.str,
+      x,
+      y,
+      width,
+      height,
+      fontSize: fontHeight,
+      hasEOL: Boolean(item.hasEOL),
+      spanIndex: currentSpanIndex,
+      angle,
+      originX: tx[4],
+      originY: tx[5],
+      advanceWidth,
+      dir: item.dir === 'rtl' || item.dir === 'ttb' ? item.dir : 'ltr',
+    });
+  }
+
+  return spans;
 }
 
 /**
@@ -422,9 +935,18 @@ export function extractPageStructure(
     };
   }
 
-  // Median body font size to help identify headings
-  const sortedFonts = lines.map((l) => l.fontSize).sort((a, b) => a - b);
-  const medianFontSize = sortedFonts[Math.floor(sortedFonts.length / 2)] || 12;
+  // Character-weighted median body font size so titles/subheadings on sparse pages don't skew body font detection
+  const linesByFont = [...lines].sort((a, b) => a.fontSize - b.fontSize);
+  const totalTextLen = linesByFont.reduce((acc, l) => acc + Math.max(1, l.text.trim().length), 0);
+  let accLen = 0;
+  let medianFontSize = 12;
+  for (const l of linesByFont) {
+    accLen += Math.max(1, l.text.trim().length);
+    if (accLen >= totalTextLen * 0.5) {
+      medianFontSize = l.fontSize;
+      break;
+    }
+  }
 
   // Group lines into paragraphs
   const paragraphLines: TextLine[][] = [];
@@ -448,7 +970,7 @@ export function extractPageStructure(
     const strongIndentStart =
       line.xLeft - prevLine.xLeft > avgHeight * 1.1 &&
       /[.!?]["')\]”’]?$/.test(prevLine.text.trim());
-    const bulletStart = /^([•\-–—*]|\d+[.)])\s+/.test(line.text.trim());
+    const bulletStart = /^([•▪◦●■◆▶➤\-–—*]|\d+[.)])\s+/.test(line.text.trim());
 
     if (
       columnChanged ||
@@ -467,6 +989,7 @@ export function extractPageStructure(
 
   const paragraphs: ParagraphItem[] = [];
   const allSentences: SentenceItem[] = [];
+  let pageRawCursor = 0;
 
   for (const pLines of paragraphLines) {
     let paraText = '';
@@ -480,8 +1003,12 @@ export function extractPageStructure(
       totalChars += line.text.length;
 
       if (li > 0 && paraText.length > 0) {
-        // De-hyphenate wrapped words like "compre-" + "hension" -> "comprehension"
-        if (/[A-Za-z]-$/.test(paraText) && /^[a-z]/.test(line.text)) {
+        // De-hyphenate wrapped words like "compre-" + "hension" or soft-hyphen wraps -> "comprehension"
+        const endsWithSoftHyphen = /[A-Za-z]\u00AD$/.test(paraText);
+        const endsWithHardHyphen = /[A-Za-z]-$/.test(paraText);
+        const nextStartsLower = /^[a-z]/.test(line.text);
+        const nextStartsAlpha = /^[A-Za-z]/.test(line.text);
+        if ((endsWithSoftHyphen && nextStartsAlpha) || (endsWithHardHyphen && nextStartsLower)) {
           paraText = paraText.slice(0, -1);
           paraChars.pop();
         } else if (!paraText.endsWith(' ')) {
@@ -498,10 +1025,17 @@ export function extractPageStructure(
 
       for (let ci = 0; ci < line.chars.length; ci++) {
         const entry = line.chars[ci];
+        if (entry.char === '\u00AD' && ci < line.chars.length - 1) continue;
         if (entry.char === ' ' && paraText.endsWith(' ')) continue;
         paraText += entry.char;
         paraChars.push(entry);
       }
+    }
+
+    // Strip any trailing leftover soft hyphen
+    if (paraText.endsWith('\u00AD')) {
+      paraText = paraText.slice(0, -1);
+      paraChars.pop();
     }
 
     const trimmed = paraText.trim();
@@ -535,6 +1069,8 @@ export function extractPageStructure(
       const sentenceChars = cleanChars.slice(sStart, sEnd);
       const sentenceRects = mergeRectsByLine(sentenceChars.map((c) => c.rect));
       const words = buildWordsForSentence(sentenceText, sentenceChars);
+      const sourceSpans = buildSourceSpansFromChars(sentenceChars);
+      const positionMap = buildPositionMapFromChars(sentenceText, sentenceChars);
 
       const sentenceItem: SentenceItem = {
         id: `${paragraphId}-s-${paraSentences.length}`,
@@ -545,12 +1081,18 @@ export function extractPageStructure(
         text: sentenceText,
         rects: sentenceRects,
         words,
+        pageCharStart: pageRawCursor + sStart,
+        pageCharEnd: pageRawCursor + sEnd,
+        ...(positionMap.length > 0 ? { positionMap } : {}),
+        ...(sourceSpans.length > 0 ? { sourceSpans } : {}),
       };
       paraSentences.push(sentenceItem);
       allSentences.push(sentenceItem);
     }
 
     if (paraSentences.length === 0) continue;
+
+    pageRawCursor += trimmed.length + 2; // matches paragraphs.map(p => p.text).join('\n\n')
 
     paragraphs.push({
       id: paragraphId,
@@ -709,6 +1251,96 @@ export function splitIntoSpeechChunks(
   return chunks;
 }
 
+function isStandalonePageNumberText(text: string): boolean {
+  const clean = text.trim();
+  if (!clean || clean.length > 28) return false;
+  return (
+    /^(?:page\s+)?\d{1,4}(?:\s*(?:of|\/)\s*\d{1,4})?$/i.test(clean) ||
+    /^[-–—|]\s*\d{1,4}\s*[-–—|]$/i.test(clean) ||
+    /^p\.?\s*\d{1,4}$/i.test(clean) ||
+    /^[ivxlcdm]{1,6}$/i.test(clean)
+  );
+}
+
+/**
+ * Identify running headers, footers, and standalone margin page numbers across extracted pages.
+ * Marks matching paragraphs and sentences with `isHeaderFooter: true` so continuous reading
+ * flows naturally without interrupting sentences with "Page 4" or repeated journal headers.
+ */
+export function markHeadersAndFooters(pages: PageTextModel[]): void {
+  if (pages.length === 0) return;
+
+  const topMarginCounts = new Map<string, number>();
+  const bottomMarginCounts = new Map<string, number>();
+
+  const normalizeMarginKey = (text: string): string =>
+    text
+      .trim()
+      .toLowerCase()
+      .replace(/\d+/g, '#')
+      .replace(/\s+/g, ' ');
+
+  for (const page of pages) {
+    if (page.paragraphs.length <= 1) continue;
+    const seenTopOnPage = new Set<string>();
+    const seenBottomOnPage = new Set<string>();
+
+    for (const para of page.paragraphs) {
+      if (para.isOcr || para.text.length > 100 || para.rects.length === 0) continue;
+      const minY = Math.min(...para.rects.map((r) => r.y));
+      const maxY = Math.max(...para.rects.map((r) => r.y + r.h));
+
+      if (maxY <= 0.11) {
+        const key = normalizeMarginKey(para.text);
+        if (key && !seenTopOnPage.has(key)) {
+          seenTopOnPage.add(key);
+          topMarginCounts.set(key, (topMarginCounts.get(key) ?? 0) + 1);
+        }
+      } else if (minY >= 0.89) {
+        const key = normalizeMarginKey(para.text);
+        if (key && !seenBottomOnPage.has(key)) {
+          seenBottomOnPage.add(key);
+          bottomMarginCounts.set(key, (bottomMarginCounts.get(key) ?? 0) + 1);
+        }
+      }
+    }
+  }
+
+  for (const page of pages) {
+    // Never mark every paragraph on a page as header/footer
+    const nonMarginExists = page.paragraphs.some((para) => {
+      if (para.rects.length === 0) return true;
+      const minY = Math.min(...para.rects.map((r) => r.y));
+      const maxY = Math.max(...para.rects.map((r) => r.y + r.h));
+      return maxY > 0.11 && minY < 0.89;
+    });
+    if (!nonMarginExists || page.paragraphs.length <= 1) continue;
+
+    for (const para of page.paragraphs) {
+      if (para.isOcr || para.text.length > 100 || para.rects.length === 0) continue;
+      const minY = Math.min(...para.rects.map((r) => r.y));
+      const maxY = Math.max(...para.rects.map((r) => r.y + r.h));
+      const inTopMargin = maxY <= 0.11;
+      const inBottomMargin = minY >= 0.89;
+      if (!inTopMargin && !inBottomMargin) continue;
+
+      const key = normalizeMarginKey(para.text);
+      const repeatedHeader =
+        pages.length >= 3 && inTopMargin && (topMarginCounts.get(key) ?? 0) >= 2;
+      const repeatedFooter =
+        pages.length >= 3 && inBottomMargin && (bottomMarginCounts.get(key) ?? 0) >= 2;
+      const pageNum = isStandalonePageNumberText(para.text);
+
+      if (pageNum || repeatedHeader || repeatedFooter) {
+        para.isHeaderFooter = true;
+        for (const s of para.sentences) {
+          s.isHeaderFooter = true;
+        }
+      }
+    }
+  }
+}
+
 /**
  * Detect chapter/section headings across extracted pages when PDF outline is absent or sparse.
  */
@@ -716,7 +1348,7 @@ export function detectChaptersFromPages(pages: PageTextModel[]): ChapterItem[] {
   const chapters: ChapterItem[] = [];
   for (const page of pages) {
     for (const para of page.paragraphs) {
-      if (para.isHeading && para.text.length >= 3 && para.text.length <= 120) {
+      if (para.isHeading && !para.isHeaderFooter && para.text.length >= 3 && para.text.length <= 120) {
         chapters.push({
           id: `ch-${page.pageNumber}-${para.paragraphIndex}`,
           title: para.text,

@@ -6,6 +6,7 @@ import type {
   ReadingQueueEntry,
   SearchMatch,
 } from '../types';
+import { locateSentenceRange } from './textExtraction';
 
 const BASE_WORDS_PER_MINUTE = 165;
 
@@ -70,17 +71,22 @@ export function formatDuration(seconds: number): string {
  */
 export function buildReadingQueue(
   pages: PageTextModel[],
-  chapters: ChapterItem[] = []
+  chapters: ChapterItem[] = [],
+  options?: { includeHeadersFooters?: boolean }
 ): ReadingQueueEntry[] {
   const sortedPages = [...pages].sort((a, b) => a.pageNumber - b.pageNumber);
   const sortedChapters = [...chapters].sort((a, b) => a.pageNumber - b.pageNumber);
+  const includeHeadersFooters = Boolean(options?.includeHeadersFooters);
 
   const queue: ReadingQueueEntry[] = [];
   let cumulative = 0;
 
   for (const page of sortedPages) {
+    const hasBodySentences = page.sentences.some((s) => !s.isHeaderFooter && s.text.trim().length > 0);
     for (const para of page.paragraphs) {
+      if (!includeHeadersFooters && para.isHeaderFooter && hasBodySentences) continue;
       for (const sentence of para.sentences) {
+        if (!includeHeadersFooters && sentence.isHeaderFooter && hasBodySentences) continue;
         const clean = sentence.text.trim();
         if (!clean) continue;
 
@@ -256,10 +262,7 @@ export function searchInPages(pages: PageTextModel[], query: string): SearchMatc
         const suffix = snippetEnd < sentence.text.length ? '…' : '';
         const snippet = `${prefix}${sentence.text.slice(snippetStart, snippetEnd)}${suffix}`;
 
-        // Match word rects overlapping [foundAt, matchEnd] when available, else sentence rects
-        const matchingWordRects = sentence.words
-          .filter((w) => w.endChar > foundAt && w.startChar < matchEnd)
-          .map((w) => w.rect);
+        const located = locateSentenceRange(sentence, foundAt, matchEnd);
 
         matches.push({
           id: `m-${page.pageNumber}-${sentence.id}-${foundAt}`,
@@ -269,7 +272,7 @@ export function searchInPages(pages: PageTextModel[], query: string): SearchMatc
           snippet,
           matchStart: foundAt,
           matchEnd,
-          rects: matchingWordRects.length > 0 ? matchingWordRects : sentence.rects,
+          rects: located.rects.length > 0 ? located.rects : sentence.rects,
         });
 
         fromIndex = matchEnd;

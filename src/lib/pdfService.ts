@@ -1,11 +1,17 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy, PDFPageProxy, RenderTask } from 'pdfjs-dist/types/src/display/api';
-import type { ChapterItem, PageTextModel, RawTextSpan } from '../types';
+import type { ChapterItem, PageTextModel } from '../types';
 import type {
   ExtractionWorkerRequest,
   ExtractionWorkerResponse,
 } from '../workers/textExtraction.worker';
-import { buildOcrPageModel, detectChaptersFromPages, extractPageStructure } from './textExtraction';
+import {
+  buildOcrPageModel,
+  buildSpansFromPdfTextContent,
+  detectChaptersFromPages,
+  extractPageStructure,
+  markHeadersAndFooters,
+} from './textExtraction';
 
 // Bundle PDF.js worker locally with Vite so it works hermetically without external CDN fetches
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
@@ -132,8 +138,8 @@ export async function renderPageToCanvas(
 
   canvas.width = Math.max(1, Math.floor(hiDpiViewport.width));
   canvas.height = Math.max(1, Math.floor(hiDpiViewport.height));
-  canvas.style.width = `${Math.floor(viewport.width)}px`;
-  canvas.style.height = `${Math.floor(viewport.height)}px`;
+  canvas.style.width = `${Math.round(viewport.width)}px`;
+  canvas.style.height = `${Math.round(viewport.height)}px`;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) {
@@ -233,6 +239,62 @@ export async function renderPageForOcr(
   };
 }
 
+export interface RenderedTextLayerHandle {
+  textLayer: pdfjsLib.TextLayer;
+  textDivs: HTMLElement[];
+  width: number;
+  height: number;
+  update: (nextScale: number) => void;
+  cancel: () => void;
+}
+
+/**
+ * Render PDF.js official TextLayer for a page so native drag-selection and
+ * DOM Range glyph-box calibration match the rendered canvas exactly.
+ */
+export async function renderPageTextLayer(
+  pdfDoc: LoadedPdfDocument,
+  pageNumber: number,
+  container: HTMLElement,
+  scale: number
+): Promise<RenderedTextLayerHandle> {
+  const page = await pdfDoc.getPage(pageNumber);
+  const viewport = page.getViewport({ scale });
+  const textContent = await page.getTextContent();
+
+  container.replaceChildren();
+  container.style.setProperty('--total-scale-factor', String(scale));
+  container.style.setProperty('--scale-round-x', '1px');
+  container.style.setProperty('--scale-round-y', '1px');
+
+  const textLayer = new pdfjsLib.TextLayer({
+    textContentSource: textContent,
+    container,
+    viewport,
+  });
+
+  await textLayer.render();
+
+  return {
+    textLayer,
+    textDivs: textLayer.textDivs,
+    width: viewport.width,
+    height: viewport.height,
+    update: (nextScale: number) => {
+      container.style.setProperty('--total-scale-factor', String(nextScale));
+      const nextViewport = page.getViewport({ scale: nextScale });
+      textLayer.update({ viewport: nextViewport });
+    },
+    cancel: () => {
+      try {
+        textLayer.cancel();
+      } catch {
+        // Ignore cancelled TextLayer tasks
+      }
+    },
+  };
+}
+
 /**
  * Extract viewport-aligned text spans from a PDF.js page and structure them in a background Web Worker.
  */
@@ -245,28 +307,13 @@ export async function extractTextModelForPage(
   const viewport = page.getViewport({ scale: 1.0 });
   const textContent = await page.getTextContent();
 
-  const spans: RawTextSpan[] = [];
-  for (const item of textContent.items) {
-    if (!('str' in item) || !item.str) continue;
-    const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
-    const fontHeight = Math.hypot(tx[2], tx[3]) || Math.hypot(tx[0], tx[1]) || 12;
-    const width =
-      Math.abs(item.width * viewport.scale) ||
-      Math.max(fontHeight * 0.5, item.str.length * fontHeight * 0.45);
-    const height = Math.max(6, fontHeight * 1.15);
-    const x = tx[4];
-    const y = tx[5] - fontHeight * 0.88;
-
-    spans.push({
-      text: item.str,
-      x,
-      y,
-      width,
-      height,
-      fontSize: fontHeight,
-      hasEOL: Boolean(item.hasEOL),
-    });
-  }
+  const spans = buildSpansFromPdfTextContent(
+    textContent.items,
+    textContent.styles,
+    viewport.transform,
+    viewport.scale,
+    pdfjsLib.Util.transform
+  );
 
   const workerRes = await runExtractionWorker({
     type: 'extractPage',
@@ -306,6 +353,8 @@ export async function extractAllPagesAndChapters(
       await yieldToMainThread();
     }
   }
+
+  markHeadersAndFooters(pages);
 
   const outlineChapters = await extractOutlineChapters(pdfDoc);
   let chapters = outlineChapters;

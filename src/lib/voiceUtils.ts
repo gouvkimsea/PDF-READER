@@ -1,4 +1,5 @@
 import type { BrowserVoiceOption, NarrationStyleId, VoiceGender } from '../types';
+import { buildNaturalSpeechMap } from './textNormalization';
 
 export interface NarrationStylePreset {
   id: NarrationStyleId;
@@ -346,42 +347,7 @@ export function resolveSelectedVoiceURI(
  * - Normalizes whitespace and redundant punctuation
  */
 export function prepareTextForNaturalSpeech(rawText: string): string {
-  let text = rawText.trim();
-  if (!text) return '';
-
-  // Remove decorative bullet prefixes at line/sentence start
-  text = text.replace(/^[•▪◦●■◆▶➤-]\s+/, '');
-
-  // Replace PDF metadata pipes and double-hyphens with soft spoken pauses
-  text = text.replace(/\s*\|\s*/g, ', ');
-  text = text.replace(/\s+--\s+/g, ', ');
-  text = text.replace(/\s*—\s*/g, ', ');
-  text = text.replace(/\s*–\s*/g, ' to ');
-
-  // Replace ampersand between words with "and" for smoother phrasing
-  text = text.replace(/(\w)\s*&\s*(\w)/g, '$1 and $2');
-
-  // If an entire heading (> 12 chars, >= 2 words) is ALL CAPS, convert to natural case
-  // while leaving short acronyms (PDF, OCR, AI, USA) intact
-  const letters = text.replace(/[^A-Za-z]/g, '');
-  if (letters.length >= 12 && letters === letters.toUpperCase() && /\s/.test(text)) {
-    text = text
-      .split(/\s+/)
-      .map((word, idx) => {
-        const bare = word.replace(/[^A-Za-z]/g, '');
-        if (bare.length >= 2 && bare.length <= 4 && /^(PDF|OCR|AI|API|TTS|USA|UK|HTML|CSS|SQL|HTTP|URL)$/i.test(bare)) {
-          return word;
-        }
-        const lower = word.toLowerCase();
-        return idx === 0 ? lower.charAt(0).toUpperCase() + lower.slice(1) : lower;
-      })
-      .join(' ');
-  }
-
-  // Collapse repeated whitespace and tidy spacing before punctuation
-  text = text.replace(/\s+/g, ' ').replace(/\s+([,.;:!?])/g, '$1').trim();
-
-  return text;
+  return buildNaturalSpeechMap(rawText).spokenText;
 }
 
 /**

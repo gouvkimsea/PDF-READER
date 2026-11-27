@@ -9,13 +9,42 @@ export interface NormalizedRect {
   h: number;
 }
 
+export interface SourceSpanSlice {
+  /** Index into PDF.js textContent items with str !== undefined (matches TextLayer.textDivs) */
+  spanIndex: number;
+  /** Character start offset inside the raw PDF text item */
+  start: number;
+  /** Character end offset (exclusive) inside the raw PDF text item */
+  end: number;
+}
+
+export interface TextPositionSegment {
+  /** Character start index inside SentenceItem.text */
+  normStart: number;
+  /** Character end index (exclusive) inside SentenceItem.text */
+  normEnd: number;
+  /** Normalized 0..1 bounding rectangle on the PDF page */
+  rect: NormalizedRect;
+  /** Index into PDF.js textContent items with str !== undefined */
+  spanIndex?: number;
+  /** Character start offset inside the raw PDF text item */
+  sourceStart?: number;
+  /** Character end offset (exclusive) inside the raw PDF text item */
+  sourceEnd?: number;
+}
+
 export interface WordBox {
   text: string;
   /** Character start index inside Sentence.text */
   startChar: number;
   /** Character end index inside Sentence.text */
   endChar: number;
+  /** Primary bounding rect (first line segment for backwards compatibility) */
   rect: NormalizedRect;
+  /** All line-segment bounding rects for words wrapped/hyphenated across lines */
+  rects?: NormalizedRect[];
+  /** Exact slices inside original PDF.js text items for DOM TextLayer calibration */
+  sourceSpans?: SourceSpanSlice[];
 }
 
 export interface SentenceItem {
@@ -27,6 +56,13 @@ export interface SentenceItem {
   text: string;
   rects: NormalizedRect[];
   words: WordBox[];
+  sourceSpans?: SourceSpanSlice[];
+  /** Ordered run-level mapping from any [normStart, normEnd) in SentenceItem.text to PDF coords & raw items */
+  positionMap?: TextPositionSegment[];
+  /** Character start/end offsets inside PageTextModel.rawText */
+  pageCharStart?: number;
+  pageCharEnd?: number;
+  isHeaderFooter?: boolean;
   isOcr?: boolean;
 }
 
@@ -39,6 +75,7 @@ export interface ParagraphItem {
   fontSize: number;
   rects: NormalizedRect[];
   sentences: SentenceItem[];
+  isHeaderFooter?: boolean;
   isOcr?: boolean;
 }
 
@@ -63,16 +100,27 @@ export interface ChapterItem {
 
 export interface RawTextSpan {
   text: string;
-  /** Viewport pixels from left */
+  /** Viewport pixels from left (axis-aligned bounding box) */
   x: number;
-  /** Viewport pixels from top */
+  /** Viewport pixels from top (axis-aligned bounding box) */
   y: number;
-  /** Viewport pixel width */
+  /** Viewport pixel width (axis-aligned bounding box) */
   width: number;
-  /** Viewport pixel height */
+  /** Viewport pixel height (axis-aligned bounding box) */
   height: number;
   fontSize: number;
   hasEOL?: boolean;
+  /** Index of the corresponding item in PDF.js TextContent / TextLayer.textDivs */
+  spanIndex?: number;
+  /** Baseline rotation angle in radians (0 = horizontal LTR) */
+  angle?: number;
+  /** Exact baseline origin in viewport pixels (used for rotated char rect projection) */
+  originX?: number;
+  originY?: number;
+  /** Advance length along baseline in viewport pixels */
+  advanceWidth?: number;
+  /** Text direction reported by PDF.js ('ltr' | 'rtl' | 'ttb') */
+  dir?: 'ltr' | 'rtl' | 'ttb';
 }
 
 export interface ReadingQueueEntry {

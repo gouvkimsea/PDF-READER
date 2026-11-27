@@ -1,6 +1,7 @@
 import type { NarrationStyleId } from '../../types';
 import { getCachedAudio, putCachedAudio } from '../storage';
-import { getNarrationStylePrompt, prepareTextForNaturalSpeech } from '../voiceUtils';
+import { buildNaturalSpeechMap, mapSpokenRangeToOriginal } from '../textNormalization';
+import { getNarrationStylePrompt } from '../voiceUtils';
 import type { SpeakCallbacks, SpeakRequest, TTSProvider } from './types';
 import {
   clampAudioVolume,
@@ -77,13 +78,12 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
   }
 
   private async fetchOrLoadAudioBlob(
-    rawText: string,
+    cleanText: string,
     voiceId: string,
     styleId: NarrationStyleId,
     stylePrompt: string,
     signal?: AbortSignal
   ): Promise<Blob> {
-    const cleanText = prepareTextForNaturalSpeech(rawText);
     const cacheKey = this.buildCacheKey(voiceId, styleId, cleanText);
     const cached = await getCachedAudio(cacheKey);
     if (cached?.blob) {
@@ -131,7 +131,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
     stylePrompt: string
   ): void {
     for (const raw of texts.slice(0, 2)) {
-      const clean = prepareTextForNaturalSpeech(raw);
+      const clean = buildNaturalSpeechMap(raw).spokenText;
       if (!clean) continue;
       const cacheKey = this.buildCacheKey(voiceId, styleId, clean);
       if (this.inflightPrefetch.has(cacheKey)) continue;
@@ -284,7 +284,8 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
   }
 
   async speak(request: SpeakRequest, callbacks: SpeakCallbacks): Promise<void> {
-    const cleanText = prepareTextForNaturalSpeech(request.text);
+    const speechMap = buildNaturalSpeechMap(request.text);
+    const cleanText = speechMap.spokenText;
     if (!cleanText) {
       callbacks.onEnd?.();
       return;
@@ -327,27 +328,76 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
       this.activeObjectUrl = objectUrl;
       this.activeAudio = audio;
 
-      const originalWords = extractWordRangesFromText(request.text);
+      const spokenWords = extractWordRangesFromText(cleanText);
       let cachedTimelineDuration = -1;
       let cachedTimeline: WordTimingEntry[] = [];
       let lastEmittedWordIndex = -1;
       let paragraphFadeInStarted = false;
       let paragraphFadeOutTriggered = false;
+      let seekApplied = false;
+      let modeNotified = false;
 
-      const emitWordAtCurrentTime = () => {
-        if (token !== this.sessionToken || originalWords.length === 0) return;
-        const durationMs =
-          Number.isFinite(audio.duration) && audio.duration > 0
-            ? audio.duration * 1000
-            : estimateSentenceDurationMs(cleanText, 1.0);
+      const getOrBuildTimeline = (): WordTimingEntry[] => {
+        const hasRealDuration = Number.isFinite(audio.duration) && audio.duration > 0;
+        const durationMs = hasRealDuration
+          ? audio.duration * 1000
+          : estimateSentenceDurationMs(cleanText, 1.0);
         if (Math.abs(durationMs - cachedTimelineDuration) > 25 || cachedTimeline.length === 0) {
           cachedTimelineDuration = durationMs;
-          cachedTimeline = buildWordTimingTimeline(originalWords, durationMs);
+          cachedTimeline = buildWordTimingTimeline(spokenWords, durationMs);
         }
-        const entry = findWordAtTime(cachedTimeline, audio.currentTime * 1000);
+        return cachedTimeline;
+      };
+
+      const applyInitialSeekOffset = () => {
+        if (
+          seekApplied ||
+          typeof request.startCharOffset !== 'number' ||
+          request.startCharOffset <= 0 ||
+          !Number.isFinite(audio.duration) ||
+          audio.duration <= 0
+        ) {
+          return;
+        }
+        seekApplied = true;
+        const timeline = getOrBuildTimeline();
+        const spokenIdx = speechMap.charToOriginal.findIndex(
+          (r) => r.start >= request.startCharOffset!
+        );
+        if (spokenIdx > 0 && timeline.length > 0) {
+          const matchedEntry =
+            timeline.find((e) => spokenIdx >= e.startChar && spokenIdx < e.endChar) ??
+            timeline.find((e) => e.startChar >= spokenIdx);
+          if (matchedEntry && matchedEntry.startMs > 0) {
+            audio.currentTime = Math.min(
+              Math.max(0, audio.duration - 0.05),
+              matchedEntry.startMs / 1000
+            );
+          }
+        }
+      };
+
+      const emitWordAtCurrentTime = () => {
+        if (token !== this.sessionToken || this.activeAudio !== audio || spokenWords.length === 0) {
+          return;
+        }
+        const timeline = getOrBuildTimeline();
+        const entry = findWordAtTime(timeline, audio.currentTime * 1000);
         if (entry && entry.wordIndex !== lastEmittedWordIndex) {
           lastEmittedWordIndex = entry.wordIndex;
-          callbacks.onWordBoundary?.(entry.startChar, entry.endChar - entry.startChar);
+          if (!modeNotified) {
+            modeNotified = true;
+            callbacks.onBoundaryModeChange?.('word');
+          }
+          const origRange = mapSpokenRangeToOriginal(
+            speechMap,
+            entry.startChar,
+            entry.endChar - entry.startChar
+          );
+          callbacks.onWordBoundary?.(
+            origRange.start,
+            Math.max(1, origRange.end - origRange.start)
+          );
         }
       };
 
@@ -389,7 +439,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
       const ensureWordSyncLoop = () => {
         if (
           this.wordSyncInterval !== null ||
-          (originalWords.length === 0 && !request.isParagraphEnd)
+          (spokenWords.length === 0 && !request.isParagraphEnd)
         ) {
           return;
         }
@@ -406,7 +456,8 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
 
       let hasStarted = false;
       audio.onplay = () => {
-        if (token !== this.sessionToken) return;
+        if (token !== this.sessionToken || this.activeAudio !== audio) return;
+        applyInitialSeekOffset();
         emitWordAtCurrentTime();
         ensureWordSyncLoop();
         if (!hasStarted) {

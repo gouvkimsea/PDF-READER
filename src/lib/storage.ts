@@ -229,8 +229,11 @@ export async function deleteDocument(id: string): Promise<void> {
   });
 }
 
+export const EXTRACTION_CACHE_VERSION = 3;
+
 export interface StoredExtractedTextRecord {
   docId: string;
+  schemaVersion?: number;
   pageCount: number;
   hasAnyExtractableText: boolean;
   pages: PageTextModel[];

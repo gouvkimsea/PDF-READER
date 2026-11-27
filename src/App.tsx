@@ -36,6 +36,7 @@ import {
   deleteBookmark,
   deleteDocument,
   deleteNote,
+  EXTRACTION_CACHE_VERSION,
   getCachedExtractedText,
   getDocumentById,
   getLastOpenedDocId,
@@ -55,9 +56,10 @@ import {
   setLastOpenedDocId,
   updateDocumentMeta,
 } from './lib/storage';
-import { buildOcrPageModel, detectChaptersFromPages } from './lib/textExtraction';
+import { buildOcrPageModel, detectChaptersFromPages, locateSentenceRange } from './lib/textExtraction';
 import { GeminiNeuralVoiceEngine } from './lib/tts/aiVoiceEngine';
 import { BrowserSpeechEngine } from './lib/tts/browserSpeechEngine';
+import { WordHighlightStore } from './lib/tts/wordHighlightStore';
 import { extractWordRangesFromText, findWordBoxByCharIndex } from './lib/tts/wordSync';
 import {
   clampSpeed,
@@ -81,6 +83,7 @@ import type {
   ReadingNoteItem,
   ReadingPositionState,
   SentenceItem,
+  SourceSpanSlice,
   StoredDocumentMeta,
   TTSProviderId,
   UserPreferences,
@@ -173,17 +176,22 @@ export default function App() {
   const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
   const [readingMode, setReadingMode] = useState<ReadingMode>('document');
   const [activeQueueIndex, setActiveQueueIndex] = useState<number>(0);
-  const [activeWordRect, setActiveWordRect] = useState<NormalizedRect | null>(null);
-  const [activeWordRange, setActiveWordRange] = useState<{ startChar: number; endChar: number } | null>(null);
   const [wordBoundarySeen, setWordBoundarySeen] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState(false);
   const [checkpoint, setCheckpoint] = useState<ReadingCheckpoint | null>(null);
 
+  // External RAF-batched store for high-frequency word highlights (zero root App re-renders)
+  const wordHighlightStoreRef = useRef<WordHighlightStore | null>(null);
+  if (!wordHighlightStoreRef.current) wordHighlightStoreRef.current = new WordHighlightStore();
+  const wordBoundarySeenRef = useRef(false);
+
   // Monotonic token to prevent stale async playback transitions
   const playRunIdRef = useRef(0);
   const pauseTimerRef = useRef<number | null>(null);
   const pausedResumeIndexRef = useRef<number | null>(null);
+  const pausedCharOffsetRef = useRef<number | null>(null);
+  const lastSpokenCharOffsetRef = useRef<number>(0);
   const modeEndIndexRef = useRef<number>(-1);
   const activeQueueIndexRef = useRef<number>(0);
   const playbackStatusRef = useRef<PlaybackStatus>('idle');
@@ -396,10 +404,20 @@ export default function App() {
     [persistPosition]
   );
 
+  const setWordModeFlag = useCallback((next: boolean) => {
+    if (wordBoundarySeenRef.current !== next) {
+      wordBoundarySeenRef.current = next;
+      setWordBoundarySeen(next);
+    }
+  }, []);
+
   // Stop all engines cleanly
   const stopPlayback = useCallback(() => {
     playRunIdRef.current++;
+    wordHighlightStoreRef.current?.clearImmediate();
     pausedResumeIndexRef.current = null;
+    pausedCharOffsetRef.current = null;
+    lastSpokenCharOffsetRef.current = 0;
     if (pauseTimerRef.current !== null) {
       window.clearTimeout(pauseTimerRef.current);
       pauseTimerRef.current = null;
@@ -407,10 +425,8 @@ export default function App() {
     browserEngineRef.current?.stop();
     aiEngineRef.current?.stop();
     setPlaybackStatus('idle');
-    setActiveWordRect(null);
-    setActiveWordRange(null);
-    setWordBoundarySeen(false);
-  }, []);
+    setWordModeFlag(false);
+  }, [setWordModeFlag]);
 
   // User-triggered Stop button: stops narration and pins a stop checkpoint on the exact sentence
   const handleStopNarration = useCallback(() => {
@@ -422,7 +438,7 @@ export default function App() {
 
   // Core speak-from-queue-index runner (handles multi-page continuation & clean cancellation)
   const speakFromQueueIndex = useCallback(
-    (index: number, modeOverride?: ReadingMode) => {
+    (index: number, modeOverride?: ReadingMode, startCharOffsetOverride?: number) => {
       const queue = readingQueueRef.current;
       if (queue.length === 0) {
         setSpeechError('No extractable text is available to read in this document.');
@@ -438,7 +454,9 @@ export default function App() {
       // Cancel any running speech cleanly before starting new session
       playRunIdRef.current++;
       const runId = playRunIdRef.current;
+      wordHighlightStoreRef.current?.clearImmediate();
       pausedResumeIndexRef.current = null;
+      pausedCharOffsetRef.current = null;
       if (pauseTimerRef.current !== null) {
         window.clearTimeout(pauseTimerRef.current);
         pauseTimerRef.current = null;
@@ -451,22 +469,22 @@ export default function App() {
 
       setSpeechError(null);
 
-      const speakStep = (stepIndex: number) => {
+      const speakStep = (stepIndex: number, stepStartCharOffset?: number) => {
         if (runId !== playRunIdRef.current) return;
         const currentQueue = readingQueueRef.current;
         if (stepIndex < 0 || stepIndex >= currentQueue.length || stepIndex > modeEndIndexRef.current) {
+          wordHighlightStoreRef.current?.clearImmediate();
           setPlaybackStatus('idle');
-          setActiveWordRect(null);
-          setActiveWordRange(null);
+          setWordModeFlag(false);
           return;
         }
 
         const item = currentQueue[stepIndex];
+        wordHighlightStoreRef.current?.clearImmediate();
+        lastSpokenCharOffsetRef.current = stepStartCharOffset ?? 0;
         setActiveQueueIndex(stepIndex);
         activeQueueIndexRef.current = stepIndex;
-        setActiveWordRect(null);
-        setActiveWordRange(null);
-        setWordBoundarySeen(false);
+        setWordModeFlag(false);
         setCurrentPage(item.pageNumber);
 
         // Keep checkpoint synchronized to the current spoken sentence so stopping or refreshing lands right here
@@ -520,24 +538,77 @@ export default function App() {
             prefetchNextTexts,
             isParagraphStart,
             isParagraphEnd,
+            ...(typeof stepStartCharOffset === 'number' && stepStartCharOffset > 0
+              ? { startCharOffset: stepStartCharOffset }
+              : {}),
           },
           {
             onStart: () => {
               if (runId !== playRunIdRef.current) return;
               setPlaybackStatus('playing');
             },
+            onBoundaryModeChange: (mode) => {
+              if (runId !== playRunIdRef.current) return;
+              if (mode === 'sentence') {
+                wordHighlightStoreRef.current?.clearImmediate();
+                setWordModeFlag(false);
+              } else {
+                setWordModeFlag(true);
+              }
+            },
             onWordBoundary: (charIndex, charLength) => {
               if (runId !== playRunIdRef.current) return;
               const sentenceObj = sentenceByIdRef.current.get(item.sentenceId);
               if (!sentenceObj) return;
+              lastSpokenCharOffsetRef.current = charIndex;
               if (sentenceObj.words.length > 0) {
-                const matchedWord = findWordBoxByCharIndex(sentenceObj.words, charIndex);
+                const matchedWord = findWordBoxByCharIndex(
+                  sentenceObj.words,
+                  charIndex,
+                  charLength
+                );
                 if (matchedWord) {
-                  setWordBoundarySeen(true);
-                  setActiveWordRect(matchedWord.rect);
-                  setActiveWordRange({ startChar: matchedWord.startChar, endChar: matchedWord.endChar });
+                  lastSpokenCharOffsetRef.current = matchedWord.startChar;
+                  const located = locateSentenceRange(
+                    sentenceObj,
+                    matchedWord.startChar,
+                    matchedWord.endChar
+                  );
+                  const rects =
+                    located.rects.length > 0
+                      ? located.rects
+                      : matchedWord.rects && matchedWord.rects.length > 0
+                        ? matchedWord.rects
+                        : [matchedWord.rect];
+                  const sourceSpans =
+                    located.sourceSpans.length > 0
+                      ? located.sourceSpans
+                      : matchedWord.sourceSpans ?? null;
+                  setWordModeFlag(true);
+                  wordHighlightStoreRef.current?.schedule({
+                    sentenceId: item.sentenceId,
+                    pageNumber: item.pageNumber,
+                    rects,
+                    sourceSpans,
+                    range: { startChar: matchedWord.startChar, endChar: matchedWord.endChar },
+                  });
                 }
                 return;
+              }
+              if (sentenceObj.positionMap && sentenceObj.positionMap.length > 0) {
+                const rangeEnd = charIndex + Math.max(1, charLength ?? 1);
+                const located = locateSentenceRange(sentenceObj, charIndex, rangeEnd);
+                if (located.rects.length > 0) {
+                  setWordModeFlag(true);
+                  wordHighlightStoreRef.current?.schedule({
+                    sentenceId: item.sentenceId,
+                    pageNumber: item.pageNumber,
+                    rects: located.rects,
+                    sourceSpans: located.sourceSpans.length > 0 ? located.sourceSpans : null,
+                    range: { startChar: charIndex, endChar: rangeEnd },
+                  });
+                  return;
+                }
               }
               const ocrWords = extractWordRangesFromText(sentenceObj.text);
               const matchedRange =
@@ -545,26 +616,39 @@ export default function App() {
                 ocrWords.find((w) => w.startChar >= charIndex) ??
                 null;
               if (matchedRange) {
-                setWordBoundarySeen(true);
-                setActiveWordRange({ startChar: matchedRange.startChar, endChar: matchedRange.endChar });
+                lastSpokenCharOffsetRef.current = matchedRange.startChar;
+                setWordModeFlag(true);
+                wordHighlightStoreRef.current?.schedule({
+                  sentenceId: item.sentenceId,
+                  pageNumber: item.pageNumber,
+                  rects: null,
+                  sourceSpans: null,
+                  range: { startChar: matchedRange.startChar, endChar: matchedRange.endChar },
+                });
               } else if (typeof charLength === 'number' && charLength > 0) {
-                setWordBoundarySeen(true);
-                setActiveWordRange({ startChar: charIndex, endChar: charIndex + charLength });
+                setWordModeFlag(true);
+                wordHighlightStoreRef.current?.schedule({
+                  sentenceId: item.sentenceId,
+                  pageNumber: item.pageNumber,
+                  rects: null,
+                  sourceSpans: null,
+                  range: { startChar: charIndex, endChar: charIndex + charLength },
+                });
               }
             },
             onEnd: () => {
               if (runId !== playRunIdRef.current) return;
-              const nextItem = currentQueue[stepIndex + 1];
-              if (!nextItem || stepIndex + 1 > modeEndIndexRef.current) {
+              wordHighlightStoreRef.current?.clearImmediate();
+              const nextEntry = currentQueue[stepIndex + 1];
+              if (!nextEntry || stepIndex + 1 > modeEndIndexRef.current) {
                 lockCheckpointAtIndex(stepIndex);
                 setPlaybackStatus('idle');
-                setActiveWordRect(null);
-                setActiveWordRange(null);
+                setWordModeFlag(false);
                 return;
               }
               // Insert natural human breathing pause between sentences, paragraphs, and pages
-              const isParagraphBreak = nextItem.paragraphId !== item.paragraphId;
-              const isPageBreak = nextItem.pageNumber !== item.pageNumber;
+              const isParagraphBreak = nextEntry.paragraphId !== item.paragraphId;
+              const isPageBreak = nextEntry.pageNumber !== item.pageNumber;
               const pauseMs = getInterSentencePauseMs(
                 isParagraphBreak,
                 isPageBreak,
@@ -575,6 +659,7 @@ export default function App() {
               }
               if (playbackStatusRef.current === 'paused') {
                 pausedResumeIndexRef.current = stepIndex + 1;
+                pausedCharOffsetRef.current = 0;
                 return;
               }
               pauseTimerRef.current = window.setTimeout(() => {
@@ -582,6 +667,7 @@ export default function App() {
                 if (runId !== playRunIdRef.current) return;
                 if (playbackStatusRef.current === 'paused') {
                   pausedResumeIndexRef.current = stepIndex + 1;
+                  pausedCharOffsetRef.current = 0;
                   return;
                 }
                 speakStep(stepIndex + 1);
@@ -589,18 +675,26 @@ export default function App() {
             },
             onError: (message) => {
               if (runId !== playRunIdRef.current) return;
+              wordHighlightStoreRef.current?.clearImmediate();
               lockCheckpointAtIndex(stepIndex);
               setSpeechError(message);
               setPlaybackStatus('idle');
-              setActiveWordRect(null);
+              setWordModeFlag(false);
             },
           }
         );
       };
 
-      speakStep(clampedIndex);
+      speakStep(clampedIndex, startCharOffsetOverride);
     },
-    [activeDocMeta, aiAvailable, chapters, lockCheckpointAtIndex, persistPosition]
+    [
+      activeDocMeta,
+      aiAvailable,
+      chapters,
+      lockCheckpointAtIndex,
+      persistPosition,
+      setWordModeFlag,
+    ]
   );
 
   // Open a document from IndexedDB by ID
@@ -626,6 +720,7 @@ export default function App() {
         const ocrPageNumbers = Object.keys(record.ocrPages ?? {}).map(Number);
         const cacheMatchesOcr =
           Boolean(cachedText) &&
+          cachedText!.schemaVersion === EXTRACTION_CACHE_VERSION &&
           cachedText!.pageCount === loadedPdf.numPages &&
           ocrPageNumbers.every((p) => {
             const matched = cachedText!.pages.find((cp) => cp.pageNumber === p);
@@ -656,6 +751,7 @@ export default function App() {
           setExtractionProgress(null);
           void saveCachedExtractedText({
             docId,
+            schemaVersion: EXTRACTION_CACHE_VERSION,
             pageCount: loadedPdf.numPages,
             hasAnyExtractableText,
             pages,
@@ -795,11 +891,15 @@ export default function App() {
     };
   }, [openDocumentById]);
 
-  // Cleanup audio on unmount
+  // Cleanup audio, timers, listeners & pending highlight frames on unmount
   useEffect(() => {
+    const store = wordHighlightStoreRef.current;
+    const browserEngine = browserEngineRef.current;
+    const aiEngine = aiEngineRef.current;
     return () => {
-      browserEngineRef.current?.stop();
-      aiEngineRef.current?.stop();
+      store?.clearImmediate();
+      browserEngine?.dispose();
+      aiEngine?.stop();
     };
   }, []);
 
@@ -914,7 +1014,7 @@ export default function App() {
         // Fullscreen may be blocked in embedded iframes
       });
     } else {
-      void document.exitFullscreen?.().catch(() => {});
+      void document.exitFullscreen?.().catch(() => { });
     }
   }, []);
 
@@ -968,6 +1068,47 @@ export default function App() {
     [activeDocMeta, pdfDoc, persistPosition]
   );
 
+  // Helper for navigating / seeking while paused without leaving stale paused audio active
+  const repositionWhilePaused = useCallback(
+    (targetIdx: number) => {
+      const queue = readingQueueRef.current;
+      const entry = queue[targetIdx];
+      if (!entry) return;
+      playRunIdRef.current++;
+      wordHighlightStoreRef.current?.clearImmediate();
+      if (pauseTimerRef.current !== null) {
+        window.clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = null;
+      }
+      browserEngineRef.current?.stop();
+      aiEngineRef.current?.stop();
+      setWordModeFlag(false);
+      lastSpokenCharOffsetRef.current = 0;
+      pausedCharOffsetRef.current = 0;
+      pausedResumeIndexRef.current = targetIdx;
+      const cp = createCheckpointFromEntry(entry, Date.now());
+      checkpointRef.current = cp;
+      setCheckpoint(cp);
+      if (activeDocMetaRef.current) {
+        persistPosition(
+          activeDocMetaRef.current.id,
+          entry.pageNumber,
+          entry.sentenceId,
+          entry.paragraphId,
+          targetIdx,
+          queue.length,
+          cp
+        );
+      }
+      setJumpToSentenceRequest({
+        sentenceId: entry.sentenceId,
+        pageNumber: entry.pageNumber,
+        nonce: Date.now(),
+      });
+    },
+    [persistPosition, setWordModeFlag]
+  );
+
   // Play / Pause / Resume
   const handlePlayPause = useCallback(() => {
     if (readingQueueRef.current.length === 0) {
@@ -987,6 +1128,9 @@ export default function App() {
           activeQueueIndexRef.current + 1,
           readingQueueRef.current.length - 1
         );
+        pausedCharOffsetRef.current = 0;
+      } else {
+        pausedCharOffsetRef.current = lastSpokenCharOffsetRef.current;
       }
       engine.pause();
       lockCheckpointAtIndex(activeQueueIndexRef.current);
@@ -1003,8 +1147,10 @@ export default function App() {
     if (playbackStatusRef.current === 'paused') {
       if (pausedResumeIndexRef.current !== null) {
         const resumeIdx = pausedResumeIndexRef.current;
+        const resumeChar = pausedCharOffsetRef.current ?? undefined;
         pausedResumeIndexRef.current = null;
-        speakFromQueueIndex(resumeIdx);
+        pausedCharOffsetRef.current = null;
+        speakFromQueueIndex(resumeIdx, undefined, resumeChar);
         return;
       }
       engine.resume();
@@ -1068,11 +1214,14 @@ export default function App() {
     setActiveQueueIndex(nextIdx);
     const targetPage = readingQueueRef.current[nextIdx].pageNumber;
     setCurrentPage(targetPage);
-    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
       speakFromQueueIndex(nextIdx);
+    } else if (playbackStatusRef.current === 'paused') {
+      repositionWhilePaused(nextIdx);
+    } else {
+      setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     }
-  }, [speakFromQueueIndex]);
+  }, [repositionWhilePaused, speakFromQueueIndex]);
 
   const handlePrevParagraph = useCallback(() => {
     const prevIdx = getPrevParagraphIndex(readingQueueRef.current, activeQueueIndexRef.current);
@@ -1080,38 +1229,51 @@ export default function App() {
     setActiveQueueIndex(prevIdx);
     const targetPage = readingQueueRef.current[prevIdx].pageNumber;
     setCurrentPage(targetPage);
-    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
       speakFromQueueIndex(prevIdx);
+    } else if (playbackStatusRef.current === 'paused') {
+      repositionWhilePaused(prevIdx);
+    } else {
+      setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     }
-  }, [speakFromQueueIndex]);
+  }, [repositionWhilePaused, speakFromQueueIndex]);
 
   const handleAudioPrevPage = useCallback(() => {
     const targetPage = Math.max(1, currentPage - 1);
     const idx = findQueueIndexByPage(readingQueueRef.current, targetPage);
     setCurrentPage(targetPage);
-    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     if (idx >= 0) {
       setActiveQueueIndex(idx);
       if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
         speakFromQueueIndex(idx);
+      } else if (playbackStatusRef.current === 'paused') {
+        repositionWhilePaused(idx);
+      } else {
+        setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
       }
+    } else {
+      setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     }
-  }, [currentPage, speakFromQueueIndex]);
+  }, [currentPage, repositionWhilePaused, speakFromQueueIndex]);
 
   const handleAudioNextPage = useCallback(() => {
     if (!pdfDoc) return;
     const targetPage = Math.min(pdfDoc.numPages, currentPage + 1);
     const idx = findQueueIndexByPage(readingQueueRef.current, targetPage);
     setCurrentPage(targetPage);
-    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     if (idx >= 0) {
       setActiveQueueIndex(idx);
       if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
         speakFromQueueIndex(idx);
+      } else if (playbackStatusRef.current === 'paused') {
+        repositionWhilePaused(idx);
+      } else {
+        setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
       }
+    } else {
+      setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
     }
-  }, [currentPage, pdfDoc, speakFromQueueIndex]);
+  }, [currentPage, pdfDoc, repositionWhilePaused, speakFromQueueIndex]);
 
   const handleSeekIndex = useCallback(
     (idx: number) => {
@@ -1121,13 +1283,26 @@ export default function App() {
       setActiveQueueIndex(clamped);
       const targetPage = queue[clamped].pageNumber;
       setCurrentPage(targetPage);
-      setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
       if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
         speakFromQueueIndex(clamped);
+      } else if (playbackStatusRef.current === 'paused') {
+        repositionWhilePaused(clamped);
+      } else {
+        setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
       }
     },
-    [speakFromQueueIndex]
+    [repositionWhilePaused, speakFromQueueIndex]
   );
+
+  // Helper to invalidate stale paused utterance when voice/speed/pitch changes while paused
+  const markPausedSettingsDirty = useCallback(() => {
+    if (playbackStatusRef.current !== 'paused') return;
+    playRunIdRef.current++;
+    browserEngineRef.current?.stop();
+    aiEngineRef.current?.stop();
+    pausedResumeIndexRef.current = activeQueueIndexRef.current;
+    pausedCharOffsetRef.current = lastSpokenCharOffsetRef.current;
+  }, []);
 
   // Speed change: never starts playback unexpectedly if idle/paused
   const handleSpeedChange = useCallback(
@@ -1141,14 +1316,21 @@ export default function App() {
         if (useAi) {
           aiEngineRef.current?.setRate(nextSpeed);
         } else {
-          // Restart only the active sentence cleanly at the new Web Speech rate
-          speakFromQueueIndex(activeQueueIndexRef.current);
+          speakFromQueueIndex(
+            activeQueueIndexRef.current,
+            undefined,
+            lastSpokenCharOffsetRef.current || undefined
+          );
         }
-      } else if (playbackStatusRef.current === 'paused' && useAi) {
-        aiEngineRef.current?.setRate(nextSpeed);
+      } else if (playbackStatusRef.current === 'paused') {
+        if (useAi) {
+          aiEngineRef.current?.setRate(nextSpeed);
+        } else {
+          markPausedSettingsDirty();
+        }
       }
     },
-    [aiAvailable, speakFromQueueIndex]
+    [aiAvailable, markPausedSettingsDirty, speakFromQueueIndex]
   );
 
   const handleVolumeChange = useCallback((vol: number) => {
@@ -1162,12 +1344,13 @@ export default function App() {
   const handleProviderChange = useCallback(
     (provider: TTSProviderId) => {
       const wasPlaying = playbackStatusRef.current === 'playing';
+      const resumeOffset = lastSpokenCharOffsetRef.current || undefined;
       stopPlayback();
       setSpeechError(null);
       setPrefs((prev) => ({ ...prev, ttsProvider: provider, userChosenProvider: true }));
       prefsRef.current = { ...prefsRef.current, ttsProvider: provider, userChosenProvider: true };
       if (wasPlaying) {
-        speakFromQueueIndex(activeQueueIndexRef.current);
+        speakFromQueueIndex(activeQueueIndexRef.current, undefined, resumeOffset);
       }
     },
     [speakFromQueueIndex, stopPlayback]
@@ -1178,10 +1361,16 @@ export default function App() {
       setPrefs((prev) => ({ ...prev, narrationStyle: styleId }));
       prefsRef.current = { ...prefsRef.current, narrationStyle: styleId };
       if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'gemini') {
-        speakFromQueueIndex(activeQueueIndexRef.current);
+        speakFromQueueIndex(
+          activeQueueIndexRef.current,
+          undefined,
+          lastSpokenCharOffsetRef.current || undefined
+        );
+      } else if (playbackStatusRef.current === 'paused' && prefsRef.current.ttsProvider === 'gemini') {
+        markPausedSettingsDirty();
       }
     },
-    [speakFromQueueIndex]
+    [markPausedSettingsDirty, speakFromQueueIndex]
   );
 
   const handlePitchChange = useCallback(
@@ -1190,10 +1379,16 @@ export default function App() {
       setPrefs((prev) => ({ ...prev, pitch: clamped }));
       prefsRef.current = { ...prefsRef.current, pitch: clamped };
       if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'browser') {
-        speakFromQueueIndex(activeQueueIndexRef.current);
+        speakFromQueueIndex(
+          activeQueueIndexRef.current,
+          undefined,
+          lastSpokenCharOffsetRef.current || undefined
+        );
+      } else if (playbackStatusRef.current === 'paused' && prefsRef.current.ttsProvider === 'browser') {
+        markPausedSettingsDirty();
       }
     },
-    [speakFromQueueIndex]
+    [markPausedSettingsDirty, speakFromQueueIndex]
   );
 
   const handleSelectBrowserVoice = useCallback(
@@ -1201,10 +1396,16 @@ export default function App() {
       setPrefs((prev) => ({ ...prev, selectedBrowserVoiceURI: uri }));
       prefsRef.current = { ...prefsRef.current, selectedBrowserVoiceURI: uri };
       if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'browser') {
-        speakFromQueueIndex(activeQueueIndexRef.current);
+        speakFromQueueIndex(
+          activeQueueIndexRef.current,
+          undefined,
+          lastSpokenCharOffsetRef.current || undefined
+        );
+      } else if (playbackStatusRef.current === 'paused' && prefsRef.current.ttsProvider === 'browser') {
+        markPausedSettingsDirty();
       }
     },
-    [speakFromQueueIndex]
+    [markPausedSettingsDirty, speakFromQueueIndex]
   );
 
   const handleSelectAiVoice = useCallback(
@@ -1212,10 +1413,16 @@ export default function App() {
       setPrefs((prev) => ({ ...prev, selectedAiVoice: voiceId }));
       prefsRef.current = { ...prefsRef.current, selectedAiVoice: voiceId };
       if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'gemini') {
-        speakFromQueueIndex(activeQueueIndexRef.current);
+        speakFromQueueIndex(
+          activeQueueIndexRef.current,
+          undefined,
+          lastSpokenCharOffsetRef.current || undefined
+        );
+      } else if (playbackStatusRef.current === 'paused' && prefsRef.current.ttsProvider === 'gemini') {
+        markPausedSettingsDirty();
       }
     },
-    [speakFromQueueIndex]
+    [markPausedSettingsDirty, speakFromQueueIndex]
   );
 
   const handlePreviewVoice = useCallback(async () => {
@@ -1249,55 +1456,6 @@ export default function App() {
       setPreviewingVoice(false);
     }
   }, [aiAvailable, stopPlayback]);
-
-  // Direct reading triggers from document interactions
-  const handleClickSentence = useCallback(
-    (sentence: SentenceItem) => {
-      const idx = findQueueIndexBySentence(readingQueueRef.current, sentence.id);
-      if (idx >= 0) {
-        setResumePrompt(null);
-        speakFromQueueIndex(idx, 'document');
-      }
-    },
-    [speakFromQueueIndex]
-  );
-
-  const handleReadParagraph = useCallback(
-    (paragraph: ParagraphItem) => {
-      const idx = findQueueIndexByParagraph(readingQueueRef.current, paragraph.id);
-      if (idx >= 0) {
-        setResumePrompt(null);
-        speakFromQueueIndex(idx, 'document');
-      }
-    },
-    [speakFromQueueIndex]
-  );
-
-  const handleReadPage = useCallback(
-    (pageNumber: number) => {
-      const idx = findQueueIndexByPage(readingQueueRef.current, pageNumber);
-      if (idx >= 0) {
-        setResumePrompt(null);
-        speakFromQueueIndex(idx, 'page');
-      }
-    },
-    [speakFromQueueIndex]
-  );
-
-  const handleReadChapter = useCallback(
-    (chapter: ChapterItem) => {
-      const idx = chapter.paragraphId
-        ? findQueueIndexByParagraph(readingQueueRef.current, chapter.paragraphId)
-        : findQueueIndexByPage(readingQueueRef.current, chapter.pageNumber);
-      setCurrentPage(chapter.pageNumber);
-      setJumpToPageRequest({ page: chapter.pageNumber, nonce: Date.now() });
-      if (idx >= 0) {
-        setResumePrompt(null);
-        speakFromQueueIndex(idx, 'chapter');
-      }
-    },
-    [speakFromQueueIndex]
-  );
 
   // Read arbitrary user-selected text immediately
   const handleReadSelection = useCallback(
@@ -1342,6 +1500,60 @@ export default function App() {
       );
     },
     [aiAvailable, stopPlayback]
+  );
+
+  // Direct reading triggers from document interactions
+  const handleClickSentence = useCallback(
+    (sentence: SentenceItem) => {
+      const idx = findQueueIndexBySentence(readingQueueRef.current, sentence.id);
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'document');
+      } else if (sentence.text.trim()) {
+        // Header/footer sentences skipped from auto-queue can still be read on explicit click
+        handleReadSelection(sentence.text);
+      }
+    },
+    [handleReadSelection, speakFromQueueIndex]
+  );
+
+  const handleReadParagraph = useCallback(
+    (paragraph: ParagraphItem) => {
+      const idx = findQueueIndexByParagraph(readingQueueRef.current, paragraph.id);
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'document');
+      } else if (paragraph.text.trim()) {
+        handleReadSelection(paragraph.text);
+      }
+    },
+    [handleReadSelection, speakFromQueueIndex]
+  );
+
+  const handleReadPage = useCallback(
+    (pageNumber: number) => {
+      const idx = findQueueIndexByPage(readingQueueRef.current, pageNumber);
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'page');
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handleReadChapter = useCallback(
+    (chapter: ChapterItem) => {
+      const idx = chapter.paragraphId
+        ? findQueueIndexByParagraph(readingQueueRef.current, chapter.paragraphId)
+        : findQueueIndexByPage(readingQueueRef.current, chapter.pageNumber);
+      setCurrentPage(chapter.pageNumber);
+      setJumpToPageRequest({ page: chapter.pageNumber, nonce: Date.now() });
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'chapter');
+      }
+    },
+    [speakFromQueueIndex]
   );
 
   // Run OCR on a scanned / image-only PDF page
@@ -1408,6 +1620,7 @@ export default function App() {
         );
         void saveCachedExtractedText({
           docId: activeDocMeta.id,
+          schemaVersion: EXTRACTION_CACHE_VERSION,
           pageCount: pdfDoc.numPages,
           hasAnyExtractableText: nextPages.some((p) => p.hasExtractableText),
           pages: nextPages,
@@ -1751,9 +1964,11 @@ export default function App() {
           jumpToPageRequest={jumpToPageRequest}
           jumpToSentenceRequest={jumpToSentenceRequest}
           activeSentenceId={activeSentenceId}
-          activeWordRect={activeWordRect}
-          activeWordRange={activeWordRange}
+          activeSentencePage={activeSentenceId ? (activeQueueItem?.pageNumber ?? null) : null}
+          wordHighlightStore={wordHighlightStoreRef.current!}
+          wordHighlightActive={wordBoundarySeen}
           isPlaying={playbackStatus === 'playing'}
+          isPaused={playbackStatus === 'paused'}
           isLoadingAudio={playbackStatus === 'loading'}
           checkpoint={checkpoint}
           searchMatches={searchMatches}
