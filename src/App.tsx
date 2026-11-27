@@ -1,0 +1,1841 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FileUp } from 'lucide-react';
+import { AudioPlayerBar } from './components/AudioPlayerBar';
+import { LeftSidebar } from './components/LeftSidebar';
+import { PdfViewer } from './components/PdfViewer';
+import { RightSidebar } from './components/RightSidebar';
+import { TopBar } from './components/TopBar';
+import { useOnlineStatus } from './hooks/useOnlineStatus';
+import {
+  buildOfflineLocalExcerptAnswer,
+  detectLocalAiCapabilities,
+  type LocalAICapabilities,
+} from './lib/localAi';
+import {
+  extractAllPagesAndChapters,
+  loadPdfFromArrayBuffer,
+  renderPageForOcr,
+  type LoadedPdfDocument,
+} from './lib/pdfService';
+import {
+  buildReadingQueue,
+  computeReadingProgress,
+  createCheckpointFromEntry,
+  findQueueIndexByPage,
+  findQueueIndexByParagraph,
+  findQueueIndexBySentence,
+  getElapsedSeconds,
+  getModeEndIndex,
+  getNextParagraphIndex,
+  getPrevParagraphIndex,
+  getTotalDurationSeconds,
+  searchInPages,
+} from './lib/readingQueue';
+import { createSampleDocuments } from './lib/samplePdfGenerator';
+import {
+  deleteBookmark,
+  deleteDocument,
+  deleteNote,
+  getCachedExtractedText,
+  getDocumentById,
+  getLastOpenedDocId,
+  getReadingPosition,
+  listAllReadingPositions,
+  listBookmarks,
+  listDocumentMetas,
+  listNotes,
+  loadPreferences,
+  loadPreferencesFromDB,
+  saveBookmark,
+  saveCachedExtractedText,
+  saveDocument,
+  saveNote,
+  savePreferences,
+  saveReadingPosition,
+  setLastOpenedDocId,
+  updateDocumentMeta,
+} from './lib/storage';
+import { buildOcrPageModel, detectChaptersFromPages } from './lib/textExtraction';
+import { GeminiNeuralVoiceEngine } from './lib/tts/aiVoiceEngine';
+import { BrowserSpeechEngine } from './lib/tts/browserSpeechEngine';
+import {
+  clampSpeed,
+  getInterSentencePauseMs,
+  getNarrationStylePrompt,
+  resolveSelectedVoiceURI,
+} from './lib/voiceUtils';
+import type {
+  AIVoiceOption,
+  AssistantMessage,
+  BookmarkItem,
+  BrowserVoiceOption,
+  ChapterItem,
+  NarrationStyleId,
+  NormalizedRect,
+  PageTextModel,
+  ParagraphItem,
+  PlaybackStatus,
+  ReadingCheckpoint,
+  ReadingMode,
+  ReadingNoteItem,
+  ReadingPositionState,
+  SentenceItem,
+  StoredDocumentMeta,
+  TTSProviderId,
+  UserPreferences,
+  VoiceGender,
+} from './types';
+
+const FALLBACK_AI_VOICES: AIVoiceOption[] = [
+  { id: 'Kore', name: 'Kore', gender: 'female', language: 'en-US', description: 'Warm, articulate studio narrator' },
+  { id: 'Puck', name: 'Puck', gender: 'male', language: 'en-US', description: 'Crisp, upbeat conversational voice' },
+  { id: 'Charon', name: 'Charon', gender: 'male', language: 'en-US', description: 'Deep, calm audiobook baritone' },
+  { id: 'Fenrir', name: 'Fenrir', gender: 'male', language: 'en-US', description: 'Clear, authoritative documentary tone' },
+  { id: 'Zephyr', name: 'Zephyr', gender: 'female', language: 'en-US', description: 'Light, expressive reading voice' },
+];
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+  const isOnlineRef = useRef(isOnline);
+  useEffect(() => {
+    isOnlineRef.current = isOnline;
+  }, [isOnline]);
+
+  const [prefs, setPrefs] = useState<UserPreferences>(() => loadPreferences());
+  const [localAiCapabilities, setLocalAiCapabilities] = useState<LocalAICapabilities | null>(null);
+  const [extractionProgress, setExtractionProgress] = useState<{
+    extracted: number;
+    total: number;
+  } | null>(null);
+
+  // Layout panels (responsive defaults)
+  const [leftSidebarOpen, setLeftSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [rightSidebarOpen, setRightSidebarOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1280 : true
+  );
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  // Document & PDF state
+  const [libraryDocs, setLibraryDocs] = useState<StoredDocumentMeta[]>([]);
+  const [positionsByDoc, setPositionsByDoc] = useState<Record<string, ReadingPositionState>>({});
+  const [activeDocMeta, setActiveDocMeta] = useState<StoredDocumentMeta | null>(null);
+  const [pdfDoc, setPdfDoc] = useState<LoadedPdfDocument | null>(null);
+  const [pageModels, setPageModels] = useState<PageTextModel[]>([]);
+  const [chapters, setChapters] = useState<ChapterItem[]>([]);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [zoom, setZoom] = useState<number>(1.5);
+  const [jumpToPageRequest, setJumpToPageRequest] = useState<{ page: number; nonce: number } | null>(null);
+  const [jumpToSentenceRequest, setJumpToSentenceRequest] = useState<{
+    sentenceId: string;
+    pageNumber: number;
+    nonce: number;
+  } | null>(null);
+  const [docLoadError, setDocLoadError] = useState<string | null>(null);
+
+  // Search state
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeSearchIndex, setActiveSearchIndex] = useState(0);
+
+  // Bookmarks, Notes, Assistant
+  const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
+  const [notes, setNotes] = useState<ReadingNoteItem[]>([]);
+  const [selectedQuote, setSelectedQuote] = useState('');
+  const [assistantMessages, setAssistantMessages] = useState<AssistantMessage[]>([]);
+  const [assistantLoading, setAssistantLoading] = useState(false);
+  const [assistantError, setAssistantError] = useState<string | null>(null);
+
+  // OCR state
+  const [ocrLoadingPages, setOcrLoadingPages] = useState<Record<number, boolean>>({});
+  const [ocrError, setOcrError] = useState<string | null>(null);
+
+  // Resume state
+  const [resumePrompt, setResumePrompt] = useState<{
+    page: number;
+    sentenceId: string | null;
+    progressPercent: number;
+  } | null>(null);
+
+  // Audio / TTS state
+  const browserEngineRef = useRef<BrowserSpeechEngine | null>(null);
+  const aiEngineRef = useRef<GeminiNeuralVoiceEngine | null>(null);
+  if (!browserEngineRef.current) browserEngineRef.current = new BrowserSpeechEngine();
+  if (!aiEngineRef.current) aiEngineRef.current = new GeminiNeuralVoiceEngine();
+
+  const [browserVoices, setBrowserVoices] = useState<BrowserVoiceOption[]>([]);
+  const [aiAvailable, setAiAvailable] = useState(false);
+  const [aiVoices, setAiVoices] = useState<AIVoiceOption[]>(FALLBACK_AI_VOICES);
+
+  const [playbackStatus, setPlaybackStatus] = useState<PlaybackStatus>('idle');
+  const [readingMode, setReadingMode] = useState<ReadingMode>('document');
+  const [activeQueueIndex, setActiveQueueIndex] = useState<number>(0);
+  const [activeWordRect, setActiveWordRect] = useState<NormalizedRect | null>(null);
+  const [wordBoundarySeen, setWordBoundarySeen] = useState(false);
+  const [speechError, setSpeechError] = useState<string | null>(null);
+  const [previewingVoice, setPreviewingVoice] = useState(false);
+  const [checkpoint, setCheckpoint] = useState<ReadingCheckpoint | null>(null);
+
+  // Monotonic token to prevent stale async playback transitions
+  const playRunIdRef = useRef(0);
+  const pauseTimerRef = useRef<number | null>(null);
+  const pausedResumeIndexRef = useRef<number | null>(null);
+  const modeEndIndexRef = useRef<number>(-1);
+  const activeQueueIndexRef = useRef<number>(0);
+  const playbackStatusRef = useRef<PlaybackStatus>('idle');
+  const prefsRef = useRef<UserPreferences>(prefs);
+  const readingModeRef = useRef<ReadingMode>(readingMode);
+  const checkpointRef = useRef<ReadingCheckpoint | null>(null);
+  const activeDocMetaRef = useRef<StoredDocumentMeta | null>(null);
+
+  useEffect(() => {
+    prefsRef.current = prefs;
+    savePreferences(prefs);
+  }, [prefs]);
+
+  useEffect(() => {
+    readingModeRef.current = readingMode;
+  }, [readingMode]);
+
+  useEffect(() => {
+    playbackStatusRef.current = playbackStatus;
+  }, [playbackStatus]);
+
+  useEffect(() => {
+    activeQueueIndexRef.current = activeQueueIndex;
+  }, [activeQueueIndex]);
+
+  useEffect(() => {
+    checkpointRef.current = checkpoint;
+  }, [checkpoint]);
+
+  useEffect(() => {
+    activeDocMetaRef.current = activeDocMeta;
+  }, [activeDocMeta]);
+
+  // Sync Tailwind dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (prefs.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [prefs.theme]);
+
+  // Subscribe to asynchronous browser speech voice loading
+  useEffect(() => {
+    const engine = browserEngineRef.current!;
+    const unsubscribe = engine.subscribeVoices((voices) => {
+      setBrowserVoices(voices);
+      setPrefs((prev) => {
+        const resolved = resolveSelectedVoiceURI(voices, prev.selectedBrowserVoiceURI);
+        if (resolved === prev.selectedBrowserVoiceURI) return prev;
+        return { ...prev, selectedBrowserVoiceURI: resolved };
+      });
+    });
+    return unsubscribe;
+  }, []);
+
+  // Hydrate preferences from IndexedDB & probe optional local WebGPU AI capabilities on mount
+  useEffect(() => {
+    let cancelled = false;
+    void loadPreferencesFromDB().then((dbPrefs) => {
+      if (cancelled || !dbPrefs) return;
+      setPrefs((prev) => ({ ...prev, ...dbPrefs }));
+    });
+    void detectLocalAiCapabilities().then((caps) => {
+      if (!cancelled) setLocalAiCapabilities(caps);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Query backend AI voice / OCR / assistant status only when online
+  useEffect(() => {
+    if (!isOnline) {
+      setAiAvailable(false);
+      return;
+    }
+    let cancelled = false;
+    void fetch('/api/ai/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then(
+        (
+          data: {
+            available?: boolean;
+            voices?: AIVoiceOption[];
+          } | null
+        ) => {
+          if (cancelled || !data) return;
+          const isAvail = Boolean(data.available);
+          setAiAvailable(isAvail);
+          if (Array.isArray(data.voices) && data.voices.length > 0) {
+            setAiVoices(data.voices);
+          }
+          // Automatically prefer lifelike Gemini Neural Voice when configured and online,
+          // unless the user explicitly opted into Browser Speech.
+          if (isAvail && !prefsRef.current.userChosenProvider && prefsRef.current.ttsProvider !== 'gemini') {
+            setPrefs((prev) => {
+              if (prev.userChosenProvider) return prev;
+              const next: UserPreferences = { ...prev, ttsProvider: 'gemini' };
+              prefsRef.current = next;
+              return next;
+            });
+          }
+        }
+      )
+      .catch(() => {
+        if (!cancelled) setAiAvailable(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOnline]);
+
+  // Build flat reading queue whenever pages or chapters change
+  const readingQueue = useMemo(() => buildReadingQueue(pageModels, chapters), [pageModels, chapters]);
+  const readingQueueRef = useRef(readingQueue);
+  useEffect(() => {
+    readingQueueRef.current = readingQueue;
+  }, [readingQueue]);
+
+  // Fast sentence lookup by ID
+  const sentenceById = useMemo(() => {
+    const map = new Map<string, SentenceItem>();
+    for (const page of pageModels) {
+      for (const s of page.sentences) {
+        map.set(s.id, s);
+      }
+    }
+    return map;
+  }, [pageModels]);
+
+  const sentenceByIdRef = useRef(sentenceById);
+  useEffect(() => {
+    sentenceByIdRef.current = sentenceById;
+  }, [sentenceById]);
+
+  const activeQueueItem = readingQueue[activeQueueIndex] ?? null;
+  const activeSentenceId =
+    playbackStatus !== 'idle' || activeQueueIndex > 0 ? (activeQueueItem?.sentenceId ?? null) : null;
+
+  // Search matches across all pages
+  const searchMatches = useMemo(
+    () => (searchOpen && searchQuery.trim() ? searchInPages(pageModels, searchQuery) : []),
+    [pageModels, searchOpen, searchQuery]
+  );
+
+  useEffect(() => {
+    setActiveSearchIndex(0);
+  }, [searchQuery, activeDocMeta?.id]);
+
+  const activeSearchMatch = searchMatches[activeSearchIndex] ?? null;
+
+  // Persist reading position & stop checkpoint to IndexedDB
+  const persistPosition = useCallback(
+    (
+      docId: string,
+      page: number,
+      sentenceId: string | null,
+      paragraphId: string | null,
+      qIndex: number,
+      qLen: number,
+      checkpointOverride?: ReadingCheckpoint | null
+    ) => {
+      const progressPercent = qLen > 0 ? computeReadingProgress(qLen, qIndex) : 0;
+      const effectiveCheckpoint =
+        checkpointOverride === undefined ? checkpointRef.current : checkpointOverride;
+      const record: ReadingPositionState = {
+        docId,
+        currentPage: page,
+        currentParagraphId: paragraphId,
+        currentSentenceId: sentenceId,
+        progressPercent,
+        updatedAt: Date.now(),
+        checkpointSentenceId: effectiveCheckpoint?.sentenceId ?? null,
+        checkpointStoppedAt: effectiveCheckpoint?.stoppedAt ?? null,
+      };
+      setPositionsByDoc((prev) => ({ ...prev, [docId]: record }));
+      void saveReadingPosition(record).catch(() => {
+        // Non-fatal IndexedDB persistence error
+      });
+    },
+    []
+  );
+
+  // Lock a visible & persistent TTS checkpoint at the exact sentence where narration stopped
+  const lockCheckpointAtIndex = useCallback(
+    (index: number) => {
+      const queue = readingQueueRef.current;
+      if (queue.length === 0) return;
+      const clamped = Math.max(0, Math.min(index, queue.length - 1));
+      const entry = queue[clamped];
+      if (!entry) return;
+      const cp = createCheckpointFromEntry(entry, Date.now());
+      checkpointRef.current = cp;
+      setCheckpoint(cp);
+      const docMeta = activeDocMetaRef.current;
+      if (docMeta) {
+        persistPosition(
+          docMeta.id,
+          entry.pageNumber,
+          entry.sentenceId,
+          entry.paragraphId,
+          clamped,
+          queue.length,
+          cp
+        );
+      }
+    },
+    [persistPosition]
+  );
+
+  // Stop all engines cleanly
+  const stopPlayback = useCallback(() => {
+    playRunIdRef.current++;
+    pausedResumeIndexRef.current = null;
+    if (pauseTimerRef.current !== null) {
+      window.clearTimeout(pauseTimerRef.current);
+      pauseTimerRef.current = null;
+    }
+    browserEngineRef.current?.stop();
+    aiEngineRef.current?.stop();
+    setPlaybackStatus('idle');
+    setActiveWordRect(null);
+    setWordBoundarySeen(false);
+  }, []);
+
+  // User-triggered Stop button: stops narration and pins a stop checkpoint on the exact sentence
+  const handleStopNarration = useCallback(() => {
+    if (playbackStatusRef.current !== 'idle') {
+      lockCheckpointAtIndex(activeQueueIndexRef.current);
+    }
+    stopPlayback();
+  }, [lockCheckpointAtIndex, stopPlayback]);
+
+  // Core speak-from-queue-index runner (handles multi-page continuation & clean cancellation)
+  const speakFromQueueIndex = useCallback(
+    (index: number, modeOverride?: ReadingMode) => {
+      const queue = readingQueueRef.current;
+      if (queue.length === 0) {
+        setSpeechError('No extractable text is available to read in this document.');
+        return;
+      }
+
+      const clampedIndex = Math.max(0, Math.min(index, queue.length - 1));
+      const effectiveMode = modeOverride ?? readingModeRef.current;
+      if (modeOverride) {
+        setReadingMode(modeOverride);
+      }
+
+      // Cancel any running speech cleanly before starting new session
+      playRunIdRef.current++;
+      const runId = playRunIdRef.current;
+      pausedResumeIndexRef.current = null;
+      if (pauseTimerRef.current !== null) {
+        window.clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = null;
+      }
+      browserEngineRef.current?.stop();
+      aiEngineRef.current?.stop();
+
+      const endBoundary = getModeEndIndex(queue, clampedIndex, effectiveMode, chapters);
+      modeEndIndexRef.current = endBoundary >= clampedIndex ? endBoundary : queue.length - 1;
+
+      setSpeechError(null);
+
+      const speakStep = (stepIndex: number) => {
+        if (runId !== playRunIdRef.current) return;
+        const currentQueue = readingQueueRef.current;
+        if (stepIndex < 0 || stepIndex >= currentQueue.length || stepIndex > modeEndIndexRef.current) {
+          setPlaybackStatus('idle');
+          setActiveWordRect(null);
+          return;
+        }
+
+        const item = currentQueue[stepIndex];
+        setActiveQueueIndex(stepIndex);
+        activeQueueIndexRef.current = stepIndex;
+        setActiveWordRect(null);
+        setWordBoundarySeen(false);
+        setCurrentPage(item.pageNumber);
+
+        // Keep checkpoint synchronized to the current spoken sentence so stopping or refreshing lands right here
+        const liveCheckpoint = createCheckpointFromEntry(item, Date.now());
+        checkpointRef.current = liveCheckpoint;
+        setCheckpoint(liveCheckpoint);
+
+        if (activeDocMeta) {
+          persistPosition(
+            activeDocMeta.id,
+            item.pageNumber,
+            item.sentenceId,
+            item.paragraphId,
+            stepIndex,
+            currentQueue.length,
+            liveCheckpoint
+          );
+        }
+
+        const activePrefs = prefsRef.current;
+        const canUseCloudAi = aiAvailable && isOnlineRef.current;
+        const useAi = activePrefs.ttsProvider === 'gemini' && canUseCloudAi;
+        const engine = useAi ? aiEngineRef.current! : browserEngineRef.current!;
+
+        setPlaybackStatus(useAi ? 'loading' : 'playing');
+
+        const prefetchNextTexts: string[] = [];
+        if (stepIndex + 1 <= modeEndIndexRef.current && currentQueue[stepIndex + 1]) {
+          prefetchNextTexts.push(currentQueue[stepIndex + 1].text);
+        }
+        if (stepIndex + 2 <= modeEndIndexRef.current && currentQueue[stepIndex + 2]) {
+          prefetchNextTexts.push(currentQueue[stepIndex + 2].text);
+        }
+
+        void engine.speak(
+          {
+            text: item.text,
+            rate: activePrefs.speed,
+            volume: activePrefs.volume,
+            pitch: activePrefs.pitch,
+            voiceId: useAi ? activePrefs.selectedAiVoice : activePrefs.selectedBrowserVoiceURI,
+            styleId: activePrefs.narrationStyle,
+            stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
+            prefetchNextTexts,
+          },
+          {
+            onStart: () => {
+              if (runId !== playRunIdRef.current) return;
+              setPlaybackStatus('playing');
+            },
+            onWordBoundary: (charIndex) => {
+              if (runId !== playRunIdRef.current) return;
+              const sentenceObj = sentenceByIdRef.current.get(item.sentenceId);
+              if (!sentenceObj || sentenceObj.words.length === 0) return;
+              const matchedWord = sentenceObj.words.find(
+                (w) => charIndex >= w.startChar && charIndex < w.endChar
+              );
+              if (matchedWord) {
+                setWordBoundarySeen(true);
+                setActiveWordRect(matchedWord.rect);
+              }
+            },
+            onEnd: () => {
+              if (runId !== playRunIdRef.current) return;
+              const nextItem = currentQueue[stepIndex + 1];
+              if (!nextItem || stepIndex + 1 > modeEndIndexRef.current) {
+                lockCheckpointAtIndex(stepIndex);
+                setPlaybackStatus('idle');
+                setActiveWordRect(null);
+                return;
+              }
+              // Insert natural human breathing pause between sentences, paragraphs, and pages
+              const isParagraphBreak = nextItem.paragraphId !== item.paragraphId;
+              const isPageBreak = nextItem.pageNumber !== item.pageNumber;
+              const pauseMs = getInterSentencePauseMs(
+                isParagraphBreak,
+                isPageBreak,
+                prefsRef.current.speed
+              );
+              if (pauseTimerRef.current !== null) {
+                window.clearTimeout(pauseTimerRef.current);
+              }
+              if (playbackStatusRef.current === 'paused') {
+                pausedResumeIndexRef.current = stepIndex + 1;
+                return;
+              }
+              pauseTimerRef.current = window.setTimeout(() => {
+                pauseTimerRef.current = null;
+                if (runId !== playRunIdRef.current) return;
+                if (playbackStatusRef.current === 'paused') {
+                  pausedResumeIndexRef.current = stepIndex + 1;
+                  return;
+                }
+                speakStep(stepIndex + 1);
+              }, pauseMs);
+            },
+            onError: (message) => {
+              if (runId !== playRunIdRef.current) return;
+              lockCheckpointAtIndex(stepIndex);
+              setSpeechError(message);
+              setPlaybackStatus('idle');
+              setActiveWordRect(null);
+            },
+          }
+        );
+      };
+
+      speakStep(clampedIndex);
+    },
+    [activeDocMeta, aiAvailable, chapters, lockCheckpointAtIndex, persistPosition]
+  );
+
+  // Open a document from IndexedDB by ID
+  const openDocumentById = useCallback(
+    async (docId: string) => {
+      stopPlayback();
+      checkpointRef.current = null;
+      setCheckpoint(null);
+      setSpeechError(null);
+      setDocLoadError(null);
+      setOcrError(null);
+      setResumePrompt(null);
+      setSearchQuery('');
+      setAssistantMessages([]);
+      setAssistantError(null);
+
+      try {
+        const record = await getDocumentById(docId);
+        if (!record) return;
+
+        const loadedPdf = await loadPdfFromArrayBuffer(record.pdfBytes);
+        const cachedText = await getCachedExtractedText(docId);
+        const ocrPageNumbers = Object.keys(record.ocrPages ?? {}).map(Number);
+        const cacheMatchesOcr =
+          Boolean(cachedText) &&
+          cachedText!.pageCount === loadedPdf.numPages &&
+          ocrPageNumbers.every((p) => {
+            const matched = cachedText!.pages.find((cp) => cp.pageNumber === p);
+            return Boolean(matched?.hasExtractableText);
+          });
+
+        let pages: PageTextModel[];
+        let extractedChapters: ChapterItem[];
+        let hasAnyExtractableText: boolean;
+
+        if (cacheMatchesOcr && cachedText) {
+          pages = cachedText.pages;
+          extractedChapters = cachedText.chapters;
+          hasAnyExtractableText = cachedText.hasAnyExtractableText;
+          setExtractionProgress(null);
+        } else {
+          setExtractionProgress({ extracted: 0, total: loadedPdf.numPages });
+          const extracted = await extractAllPagesAndChapters(
+            loadedPdf,
+            record.ocrPages,
+            (done, total) => {
+              setExtractionProgress({ extracted: done, total });
+            }
+          );
+          pages = extracted.pages;
+          extractedChapters = extracted.chapters;
+          hasAnyExtractableText = extracted.hasAnyExtractableText;
+          setExtractionProgress(null);
+          void saveCachedExtractedText({
+            docId,
+            pageCount: loadedPdf.numPages,
+            hasAnyExtractableText,
+            pages,
+            chapters: extractedChapters,
+            updatedAt: Date.now(),
+          });
+        }
+
+        const now = Date.now();
+        await updateDocumentMeta(docId, {
+          lastOpenedAt: now,
+          pageCount: loadedPdf.numPages,
+          hasTextLayer: hasAnyExtractableText,
+        });
+        setLastOpenedDocId(docId);
+
+        const [docBookmarks, docNotes, savedPos, updatedMetas] = await Promise.all([
+          listBookmarks(docId),
+          listNotes(docId),
+          getReadingPosition(docId),
+          listDocumentMetas(),
+        ]);
+
+        const updatedMeta = updatedMetas.find((m) => m.id === docId) ?? {
+          ...record,
+          pageCount: loadedPdf.numPages,
+          hasTextLayer: hasAnyExtractableText,
+          lastOpenedAt: now,
+        };
+
+        setPdfDoc(loadedPdf);
+        setActiveDocMeta(updatedMeta);
+        setPageModels(pages);
+        setChapters(extractedChapters);
+        setBookmarks(docBookmarks);
+        setNotes(docNotes);
+        setLibraryDocs(updatedMetas);
+
+        const freshQueue = buildReadingQueue(pages, extractedChapters);
+        if (savedPos && savedPos.currentPage >= 1 && savedPos.currentPage <= loadedPdf.numPages) {
+          setCurrentPage(savedPos.currentPage);
+          const restoredIdx = savedPos.currentSentenceId
+            ? findQueueIndexBySentence(freshQueue, savedPos.currentSentenceId)
+            : findQueueIndexByPage(freshQueue, savedPos.currentPage);
+          setActiveQueueIndex(restoredIdx >= 0 ? restoredIdx : 0);
+
+          const cpSentenceId =
+            savedPos.checkpointSentenceId ??
+            (savedPos.progressPercent > 0 ? savedPos.currentSentenceId : null);
+          if (cpSentenceId) {
+            const cpIdx = findQueueIndexBySentence(freshQueue, cpSentenceId);
+            if (cpIdx >= 0) {
+              const restoredCp = createCheckpointFromEntry(
+                freshQueue[cpIdx],
+                savedPos.checkpointStoppedAt ?? savedPos.updatedAt
+              );
+              checkpointRef.current = restoredCp;
+              setCheckpoint(restoredCp);
+            }
+          }
+
+          if (savedPos.progressPercent > 0 && restoredIdx > 0) {
+            setResumePrompt({
+              page: savedPos.currentPage,
+              sentenceId: savedPos.currentSentenceId,
+              progressPercent: savedPos.progressPercent,
+            });
+            setJumpToPageRequest({ page: savedPos.currentPage, nonce: Date.now() });
+          }
+        } else {
+          setCurrentPage(1);
+          setActiveQueueIndex(0);
+        }
+      } catch (err) {
+        setExtractionProgress(null);
+        const msg = err instanceof Error ? err.message : 'Unable to open PDF document.';
+        setDocLoadError(msg);
+      }
+    },
+    [stopPlayback]
+  );
+
+  // Seed deterministic sample PDFs on first load & restore last opened document
+  useEffect(() => {
+    let cancelled = false;
+
+    const bootstrapLibrary = async () => {
+      try {
+        let metas = await listDocumentMetas();
+        const samples = createSampleDocuments();
+        for (const sample of samples) {
+          if (!metas.some((m) => m.id === sample.id)) {
+            await saveDocument({
+              id: sample.id,
+              title: sample.title,
+              fileName: sample.fileName,
+              fileSize: sample.bytes.byteLength,
+              pageCount: sample.pageCount,
+              addedAt: Date.now() - (sample.hasTextLayer ? 1000 : 2000),
+              lastOpenedAt: Date.now() - (sample.hasTextLayer ? 1000 : 2000),
+              isSample: true,
+              hasTextLayer: sample.hasTextLayer,
+              pdfBytes: sample.bytes.buffer.slice(
+                sample.bytes.byteOffset,
+                sample.bytes.byteOffset + sample.bytes.byteLength
+              ) as ArrayBuffer,
+            });
+          }
+        }
+
+        metas = await listDocumentMetas();
+        const allPositions = await listAllReadingPositions();
+        if (cancelled) return;
+
+        setLibraryDocs(metas);
+        setPositionsByDoc(allPositions);
+
+        const lastDocId = getLastOpenedDocId();
+        const targetId =
+          lastDocId && metas.some((m) => m.id === lastDocId)
+            ? lastDocId
+            : metas.find((m) => m.id === 'sample-deep-reading')?.id ?? metas[0]?.id;
+
+        if (targetId) {
+          await openDocumentById(targetId);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setDocLoadError(err instanceof Error ? err.message : 'Failed to initialize PDF library.');
+        }
+      }
+    };
+
+    void bootstrapLibrary();
+    return () => {
+      cancelled = true;
+    };
+  }, [openDocumentById]);
+
+  // Cleanup audio on unmount
+  useEffect(() => {
+    return () => {
+      browserEngineRef.current?.stop();
+      aiEngineRef.current?.stop();
+    };
+  }, []);
+
+  // Handle PDF file upload (from file input or drag-and-drop)
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
+        setDocLoadError('Please select a valid PDF document (.pdf).');
+        return;
+      }
+
+      setDocLoadError(null);
+      try {
+        const buffer = await file.arrayBuffer();
+        const testPdf = await loadPdfFromArrayBuffer(buffer);
+        const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        const cleanTitle = file.name.replace(/\.pdf$/i, '').trim() || 'Untitled PDF';
+
+        await saveDocument({
+          id: docId,
+          title: cleanTitle,
+          fileName: file.name,
+          fileSize: file.size,
+          pageCount: testPdf.numPages,
+          addedAt: Date.now(),
+          lastOpenedAt: Date.now(),
+          isSample: false,
+          pdfBytes: buffer,
+        });
+
+        await openDocumentById(docId);
+      } catch (err) {
+        setDocLoadError(
+          err instanceof Error
+            ? `Could not read PDF file: ${err.message}`
+            : 'Could not read the selected PDF file.'
+        );
+      }
+    },
+    [openDocumentById]
+  );
+
+  // Drag & drop PDF anywhere on workspace
+  useEffect(() => {
+    let dragCounter = 0;
+    const onDragEnter = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes('Files')) {
+        e.preventDefault();
+        dragCounter++;
+        setIsDraggingFile(true);
+      }
+    };
+    const onDragOver = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes('Files')) {
+        e.preventDefault();
+      }
+    };
+    const onDragLeave = (e: DragEvent) => {
+      if (e.dataTransfer?.types.includes('Files')) {
+        e.preventDefault();
+        dragCounter = Math.max(0, dragCounter - 1);
+        if (dragCounter === 0) setIsDraggingFile(false);
+      }
+    };
+    const onDrop = (e: DragEvent) => {
+      e.preventDefault();
+      dragCounter = 0;
+      setIsDraggingFile(false);
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        void handleUploadFile(file);
+      }
+    };
+
+    window.addEventListener('dragenter', onDragEnter);
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter);
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [handleUploadFile]);
+
+  // Collapse overlapping drawers cleanly when viewport narrows to tablet/mobile
+  useEffect(() => {
+    const onResize = () => {
+      const w = window.innerWidth;
+      if (w < 1024) {
+        setLeftSidebarOpen(false);
+        setRightSidebarOpen(false);
+      } else if (w < 1280) {
+        setRightSidebarOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Fullscreen sync
+  useEffect(() => {
+    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const handleToggleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      void document.documentElement.requestFullscreen?.().catch(() => {
+        // Fullscreen may be blocked in embedded iframes
+      });
+    } else {
+      void document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  // Delete uploaded document
+  const handleDeleteDocument = useCallback(
+    async (docId: string) => {
+      if (activeDocMeta?.id === docId) {
+        stopPlayback();
+      }
+      await deleteDocument(docId);
+      const updated = await listDocumentMetas();
+      setLibraryDocs(updated);
+
+      if (activeDocMeta?.id === docId) {
+        if (updated.length > 0) {
+          await openDocumentById(updated[0].id);
+        } else {
+          setPdfDoc(null);
+          setActiveDocMeta(null);
+          setPageModels([]);
+          setChapters([]);
+          setLastOpenedDocId(null);
+        }
+      }
+    },
+    [activeDocMeta, openDocumentById, stopPlayback]
+  );
+
+  // Page navigation (does NOT restart speech unexpectedly)
+  const handleJumpToPage = useCallback(
+    (page: number) => {
+      if (!pdfDoc) return;
+      const clamped = Math.max(1, Math.min(pdfDoc.numPages, page));
+      setCurrentPage(clamped);
+      setJumpToPageRequest({ page: clamped, nonce: Date.now() });
+      if (playbackStatusRef.current === 'idle' && activeDocMeta) {
+        const idx = findQueueIndexByPage(readingQueueRef.current, clamped);
+        if (idx >= 0) {
+          setActiveQueueIndex(idx);
+        }
+        persistPosition(
+          activeDocMeta.id,
+          clamped,
+          idx >= 0 ? readingQueueRef.current[idx].sentenceId : null,
+          idx >= 0 ? readingQueueRef.current[idx].paragraphId : null,
+          Math.max(0, idx),
+          readingQueueRef.current.length
+        );
+      }
+    },
+    [activeDocMeta, pdfDoc, persistPosition]
+  );
+
+  // Play / Pause / Resume
+  const handlePlayPause = useCallback(() => {
+    if (readingQueueRef.current.length === 0) {
+      setSpeechError('No extractable text found in this document. Run OCR on scanned pages first.');
+      return;
+    }
+
+    const canUseCloudAi = aiAvailable && isOnlineRef.current;
+    const useAi = prefsRef.current.ttsProvider === 'gemini' && canUseCloudAi;
+    const engine = useAi ? aiEngineRef.current! : browserEngineRef.current!;
+
+    if (playbackStatusRef.current === 'playing') {
+      if (pauseTimerRef.current !== null) {
+        window.clearTimeout(pauseTimerRef.current);
+        pauseTimerRef.current = null;
+        pausedResumeIndexRef.current = Math.min(
+          activeQueueIndexRef.current + 1,
+          readingQueueRef.current.length - 1
+        );
+      }
+      engine.pause();
+      lockCheckpointAtIndex(activeQueueIndexRef.current);
+      setPlaybackStatus('paused');
+      return;
+    }
+
+    if (playbackStatusRef.current === 'loading') {
+      lockCheckpointAtIndex(activeQueueIndexRef.current);
+      stopPlayback();
+      return;
+    }
+
+    if (playbackStatusRef.current === 'paused') {
+      if (pausedResumeIndexRef.current !== null) {
+        const resumeIdx = pausedResumeIndexRef.current;
+        pausedResumeIndexRef.current = null;
+        speakFromQueueIndex(resumeIdx);
+        return;
+      }
+      engine.resume();
+      setPlaybackStatus('playing');
+      return;
+    }
+
+    // Starting from idle: start from active queue index (or first sentence of current visible page)
+    const idx =
+      activeQueueIndexRef.current > 0
+        ? activeQueueIndexRef.current
+        : Math.max(0, findQueueIndexByPage(readingQueueRef.current, currentPage));
+    setResumePrompt(null);
+    speakFromQueueIndex(idx);
+  }, [aiAvailable, currentPage, lockCheckpointAtIndex, speakFromQueueIndex, stopPlayback]);
+
+  // Jump directly to the saved TTS stop checkpoint sentence
+  const handleJumpToCheckpoint = useCallback(() => {
+    const cp = checkpointRef.current;
+    if (!cp) return;
+    setCurrentPage(cp.pageNumber);
+    setActiveQueueIndex(cp.queueIndex);
+    setJumpToSentenceRequest({
+      sentenceId: cp.sentenceId,
+      pageNumber: cp.pageNumber,
+      nonce: Date.now(),
+    });
+  }, []);
+
+  // Resume narration immediately from the stop checkpoint
+  const handleResumeFromCheckpoint = useCallback(() => {
+    const cp = checkpointRef.current;
+    if (!cp) return;
+    setResumePrompt(null);
+    speakFromQueueIndex(cp.queueIndex);
+  }, [speakFromQueueIndex]);
+
+  // Dismiss / clear the stop checkpoint pin
+  const handleClearCheckpoint = useCallback(() => {
+    checkpointRef.current = null;
+    setCheckpoint(null);
+    const docMeta = activeDocMetaRef.current;
+    const queue = readingQueueRef.current;
+    const currentItem = queue[activeQueueIndexRef.current];
+    if (docMeta) {
+      persistPosition(
+        docMeta.id,
+        currentPage,
+        currentItem?.sentenceId ?? null,
+        currentItem?.paragraphId ?? null,
+        activeQueueIndexRef.current,
+        queue.length,
+        null
+      );
+    }
+  }, [currentPage, persistPosition]);
+
+  const handleNextParagraph = useCallback(() => {
+    const nextIdx = getNextParagraphIndex(readingQueueRef.current, activeQueueIndexRef.current);
+    if (nextIdx === -1) return;
+    setActiveQueueIndex(nextIdx);
+    const targetPage = readingQueueRef.current[nextIdx].pageNumber;
+    setCurrentPage(targetPage);
+    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
+    if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+      speakFromQueueIndex(nextIdx);
+    }
+  }, [speakFromQueueIndex]);
+
+  const handlePrevParagraph = useCallback(() => {
+    const prevIdx = getPrevParagraphIndex(readingQueueRef.current, activeQueueIndexRef.current);
+    if (prevIdx === -1) return;
+    setActiveQueueIndex(prevIdx);
+    const targetPage = readingQueueRef.current[prevIdx].pageNumber;
+    setCurrentPage(targetPage);
+    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
+    if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+      speakFromQueueIndex(prevIdx);
+    }
+  }, [speakFromQueueIndex]);
+
+  const handleAudioPrevPage = useCallback(() => {
+    const targetPage = Math.max(1, currentPage - 1);
+    const idx = findQueueIndexByPage(readingQueueRef.current, targetPage);
+    setCurrentPage(targetPage);
+    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
+    if (idx >= 0) {
+      setActiveQueueIndex(idx);
+      if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+        speakFromQueueIndex(idx);
+      }
+    }
+  }, [currentPage, speakFromQueueIndex]);
+
+  const handleAudioNextPage = useCallback(() => {
+    if (!pdfDoc) return;
+    const targetPage = Math.min(pdfDoc.numPages, currentPage + 1);
+    const idx = findQueueIndexByPage(readingQueueRef.current, targetPage);
+    setCurrentPage(targetPage);
+    setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
+    if (idx >= 0) {
+      setActiveQueueIndex(idx);
+      if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+        speakFromQueueIndex(idx);
+      }
+    }
+  }, [currentPage, pdfDoc, speakFromQueueIndex]);
+
+  const handleSeekIndex = useCallback(
+    (idx: number) => {
+      const queue = readingQueueRef.current;
+      if (queue.length === 0) return;
+      const clamped = Math.max(0, Math.min(idx, queue.length - 1));
+      setActiveQueueIndex(clamped);
+      const targetPage = queue[clamped].pageNumber;
+      setCurrentPage(targetPage);
+      setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
+      if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+        speakFromQueueIndex(clamped);
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  // Speed change: never starts playback unexpectedly if idle/paused
+  const handleSpeedChange = useCallback(
+    (rawSpeed: number) => {
+      const nextSpeed = clampSpeed(rawSpeed);
+      setPrefs((prev) => ({ ...prev, speed: nextSpeed }));
+      prefsRef.current = { ...prefsRef.current, speed: nextSpeed };
+
+      const useAi = prefsRef.current.ttsProvider === 'gemini' && aiAvailable && isOnlineRef.current;
+      if (playbackStatusRef.current === 'playing') {
+        if (useAi) {
+          aiEngineRef.current?.setRate(nextSpeed);
+        } else {
+          // Restart only the active sentence cleanly at the new Web Speech rate
+          speakFromQueueIndex(activeQueueIndexRef.current);
+        }
+      } else if (playbackStatusRef.current === 'paused' && useAi) {
+        aiEngineRef.current?.setRate(nextSpeed);
+      }
+    },
+    [aiAvailable, speakFromQueueIndex]
+  );
+
+  const handleVolumeChange = useCallback((vol: number) => {
+    const clamped = Math.max(0, Math.min(1, vol));
+    setPrefs((prev) => ({ ...prev, volume: clamped }));
+    prefsRef.current = { ...prefsRef.current, volume: clamped };
+    aiEngineRef.current?.setVolume(clamped);
+    browserEngineRef.current?.setVolume(clamped);
+  }, []);
+
+  const handleProviderChange = useCallback(
+    (provider: TTSProviderId) => {
+      const wasPlaying = playbackStatusRef.current === 'playing';
+      stopPlayback();
+      setSpeechError(null);
+      setPrefs((prev) => ({ ...prev, ttsProvider: provider, userChosenProvider: true }));
+      prefsRef.current = { ...prefsRef.current, ttsProvider: provider, userChosenProvider: true };
+      if (wasPlaying) {
+        speakFromQueueIndex(activeQueueIndexRef.current);
+      }
+    },
+    [speakFromQueueIndex, stopPlayback]
+  );
+
+  const handleNarrationStyleChange = useCallback(
+    (styleId: NarrationStyleId) => {
+      setPrefs((prev) => ({ ...prev, narrationStyle: styleId }));
+      prefsRef.current = { ...prefsRef.current, narrationStyle: styleId };
+      if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'gemini') {
+        speakFromQueueIndex(activeQueueIndexRef.current);
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handlePitchChange = useCallback(
+    (pitch: number) => {
+      const clamped = Math.max(0.85, Math.min(1.15, Number(pitch.toFixed(2))));
+      setPrefs((prev) => ({ ...prev, pitch: clamped }));
+      prefsRef.current = { ...prefsRef.current, pitch: clamped };
+      if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'browser') {
+        speakFromQueueIndex(activeQueueIndexRef.current);
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handleSelectBrowserVoice = useCallback(
+    (uri: string) => {
+      setPrefs((prev) => ({ ...prev, selectedBrowserVoiceURI: uri }));
+      prefsRef.current = { ...prefsRef.current, selectedBrowserVoiceURI: uri };
+      if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'browser') {
+        speakFromQueueIndex(activeQueueIndexRef.current);
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handleSelectAiVoice = useCallback(
+    (voiceId: string) => {
+      setPrefs((prev) => ({ ...prev, selectedAiVoice: voiceId }));
+      prefsRef.current = { ...prefsRef.current, selectedAiVoice: voiceId };
+      if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'gemini') {
+        speakFromQueueIndex(activeQueueIndexRef.current);
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handlePreviewVoice = useCallback(async () => {
+    stopPlayback();
+    setSpeechError(null);
+    setPreviewingVoice(true);
+    try {
+      const activePrefs = prefsRef.current;
+      const useAi = activePrefs.ttsProvider === 'gemini' && aiAvailable && isOnlineRef.current;
+      if (useAi) {
+        await aiEngineRef.current!.previewVoice(
+          activePrefs.selectedAiVoice,
+          activePrefs.speed,
+          activePrefs.volume,
+          {
+            styleId: activePrefs.narrationStyle,
+            stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
+          }
+        );
+      } else {
+        await browserEngineRef.current!.previewVoice(
+          activePrefs.selectedBrowserVoiceURI,
+          activePrefs.speed,
+          activePrefs.volume,
+          { pitch: activePrefs.pitch }
+        );
+      }
+    } catch (err) {
+      setSpeechError(err instanceof Error ? err.message : 'Unable to preview voice.');
+    } finally {
+      setPreviewingVoice(false);
+    }
+  }, [aiAvailable, stopPlayback]);
+
+  // Direct reading triggers from document interactions
+  const handleClickSentence = useCallback(
+    (sentence: SentenceItem) => {
+      const idx = findQueueIndexBySentence(readingQueueRef.current, sentence.id);
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'document');
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handleReadParagraph = useCallback(
+    (paragraph: ParagraphItem) => {
+      const idx = findQueueIndexByParagraph(readingQueueRef.current, paragraph.id);
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'document');
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handleReadPage = useCallback(
+    (pageNumber: number) => {
+      const idx = findQueueIndexByPage(readingQueueRef.current, pageNumber);
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'page');
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  const handleReadChapter = useCallback(
+    (chapter: ChapterItem) => {
+      const idx = chapter.paragraphId
+        ? findQueueIndexByParagraph(readingQueueRef.current, chapter.paragraphId)
+        : findQueueIndexByPage(readingQueueRef.current, chapter.pageNumber);
+      setCurrentPage(chapter.pageNumber);
+      setJumpToPageRequest({ page: chapter.pageNumber, nonce: Date.now() });
+      if (idx >= 0) {
+        setResumePrompt(null);
+        speakFromQueueIndex(idx, 'chapter');
+      }
+    },
+    [speakFromQueueIndex]
+  );
+
+  // Read arbitrary user-selected text immediately
+  const handleReadSelection = useCallback(
+    (selectedText: string) => {
+      const clean = selectedText.trim();
+      if (!clean) return;
+      stopPlayback();
+      setReadingMode('selection');
+      setSpeechError(null);
+      playRunIdRef.current++;
+      const runId = playRunIdRef.current;
+
+      const activePrefs = prefsRef.current;
+      const useAi = activePrefs.ttsProvider === 'gemini' && aiAvailable && isOnlineRef.current;
+      const engine = useAi ? aiEngineRef.current! : browserEngineRef.current!;
+      setPlaybackStatus(useAi ? 'loading' : 'playing');
+
+      void engine.speak(
+        {
+          text: clean,
+          rate: activePrefs.speed,
+          volume: activePrefs.volume,
+          pitch: activePrefs.pitch,
+          voiceId: useAi ? activePrefs.selectedAiVoice : activePrefs.selectedBrowserVoiceURI,
+          styleId: activePrefs.narrationStyle,
+          stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
+        },
+        {
+          onStart: () => {
+            if (runId === playRunIdRef.current) setPlaybackStatus('playing');
+          },
+          onEnd: () => {
+            if (runId === playRunIdRef.current) setPlaybackStatus('idle');
+          },
+          onError: (msg) => {
+            if (runId === playRunIdRef.current) {
+              setSpeechError(msg);
+              setPlaybackStatus('idle');
+            }
+          },
+        }
+      );
+    },
+    [aiAvailable, stopPlayback]
+  );
+
+  // Run OCR on a scanned / image-only PDF page
+  const handleRunOcr = useCallback(
+    async (pageNumber: number) => {
+      if (!pdfDoc || !activeDocMeta) return;
+      if (!isOnlineRef.current) {
+        setOcrError(
+          'Offline mode is active: cloud OCR requires an internet connection. Previously extracted text remains cached locally.'
+        );
+        return;
+      }
+      setOcrError(null);
+      setOcrLoadingPages((prev) => ({ ...prev, [pageNumber]: true }));
+
+      try {
+        const rendered = await renderPageForOcr(pdfDoc, pageNumber);
+        const res = await fetch('/api/ai/ocr', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: rendered.imageBase64,
+            mimeType: rendered.mimeType,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          paragraphs?: string[];
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(data.error || `OCR failed with status ${res.status}.`);
+        }
+
+        const extractedParas = data.paragraphs ?? [];
+        if (extractedParas.length === 0) {
+          throw new Error(
+            'OCR completed, but no readable text was detected in this scanned image.'
+          );
+        }
+
+        const newPageModel = buildOcrPageModel(
+          pageNumber,
+          extractedParas,
+          rendered.width,
+          rendered.height
+        );
+
+        const nextPages = pageModels.map((pm) =>
+          pm.pageNumber === pageNumber ? newPageModel : pm
+        );
+        setPageModels(nextPages);
+
+        const nextOcrPages = {
+          ...(activeDocMeta.ocrPages ?? {}),
+          [pageNumber]: extractedParas,
+        };
+        await updateDocumentMeta(activeDocMeta.id, {
+          hasTextLayer: true,
+          ocrPages: nextOcrPages,
+        });
+        setActiveDocMeta((prev) =>
+          prev ? { ...prev, hasTextLayer: true, ocrPages: nextOcrPages } : prev
+        );
+        void saveCachedExtractedText({
+          docId: activeDocMeta.id,
+          pageCount: pdfDoc.numPages,
+          hasAnyExtractableText: nextPages.some((p) => p.hasExtractableText),
+          pages: nextPages,
+          chapters: chapters.length > 0 ? chapters : detectChaptersFromPages(nextPages),
+          updatedAt: Date.now(),
+        });
+      } catch (err) {
+        setOcrError(err instanceof Error ? err.message : 'Unable to extract text with OCR.');
+      } finally {
+        setOcrLoadingPages((prev) => ({ ...prev, [pageNumber]: false }));
+      }
+    },
+    [activeDocMeta, chapters, pageModels, pdfDoc]
+  );
+
+  // Bookmarks CRUD
+  const handleAddBookmark = useCallback(
+    async (title: string) => {
+      if (!activeDocMeta) return;
+      const pageModel = pageModels.find((p) => p.pageNumber === currentPage);
+      const excerpt = pageModel?.sentences[0]?.text.slice(0, 120) ?? '';
+      const item: BookmarkItem = {
+        id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        docId: activeDocMeta.id,
+        page: currentPage,
+        title,
+        excerpt,
+        createdAt: Date.now(),
+      };
+      await saveBookmark(item);
+      setBookmarks(await listBookmarks(activeDocMeta.id));
+    },
+    [activeDocMeta, currentPage, pageModels]
+  );
+
+  const handleDeleteBookmark = useCallback(
+    async (id: string) => {
+      if (!activeDocMeta) return;
+      await deleteBookmark(id);
+      setBookmarks(await listBookmarks(activeDocMeta.id));
+    },
+    [activeDocMeta]
+  );
+
+  // Notes CRUD
+  const handleAddNote = useCallback(
+    async (content: string, quote?: string) => {
+      if (!activeDocMeta) return;
+      const item: ReadingNoteItem = {
+        id: `note-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        docId: activeDocMeta.id,
+        page: currentPage,
+        sentenceId: activeSentenceId ?? undefined,
+        quote,
+        content,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      await saveNote(item);
+      setNotes(await listNotes(activeDocMeta.id));
+    },
+    [activeDocMeta, activeSentenceId, currentPage]
+  );
+
+  const handleDeleteNote = useCallback(
+    async (id: string) => {
+      if (!activeDocMeta) return;
+      await deleteNote(id);
+      setNotes(await listNotes(activeDocMeta.id));
+    },
+    [activeDocMeta]
+  );
+
+  // Optional AI & Offline Local Assistant
+  const handleAskAssistant = useCallback(
+    async (question: string) => {
+      if (!activeDocMeta) return;
+      setAssistantError(null);
+      const userMsg: AssistantMessage = {
+        id: `u-${Date.now()}`,
+        role: 'user',
+        content: question,
+        pageNumber: currentPage,
+        createdAt: Date.now(),
+      };
+      setAssistantMessages((prev) => [...prev, userMsg]);
+      setAssistantLoading(true);
+
+      const currentModel = pageModels.find((p) => p.pageNumber === currentPage);
+      const fullText = pageModels
+        .map((p) => `[Page ${p.pageNumber}]\n${p.rawText}`)
+        .join('\n\n')
+        .slice(0, 24000);
+
+      // Local offline excerpt responder whenever offline or cloud AI is unconfigured
+      if (!isOnlineRef.current || !aiAvailable) {
+        const localAnswer = buildOfflineLocalExcerptAnswer(
+          question,
+          currentModel?.rawText || fullText,
+          currentPage
+        );
+        const reply: AssistantMessage = {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          content: localAnswer,
+          pageNumber: currentPage,
+          createdAt: Date.now(),
+        };
+        setAssistantMessages((prev) => [...prev, reply]);
+        setAssistantLoading(false);
+        return;
+      }
+
+      try {
+        const contextText = currentModel?.rawText
+          ? `--- Current Page (${currentPage}) ---\n${currentModel.rawText}\n\n--- Document Excerpt ---\n${fullText}`
+          : fullText;
+
+        const res = await fetch('/api/ai/assistant', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            question,
+            documentTitle: activeDocMeta.title,
+            pageNumber: currentPage,
+            contextText,
+          }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          answer?: string;
+          error?: string;
+        };
+
+        if (!res.ok || !data.answer) {
+          throw new Error(data.error || 'Assistant request failed.');
+        }
+
+        const reply: AssistantMessage = {
+          id: `a-${Date.now()}`,
+          role: 'assistant',
+          content: data.answer,
+          pageNumber: currentPage,
+          createdAt: Date.now(),
+        };
+        setAssistantMessages((prev) => [...prev, reply]);
+      } catch {
+        const localFallback = buildOfflineLocalExcerptAnswer(
+          question,
+          currentModel?.rawText || fullText,
+          currentPage
+        );
+        setAssistantMessages((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: 'assistant',
+            content: localFallback,
+            pageNumber: currentPage,
+            createdAt: Date.now(),
+          },
+        ]);
+      } finally {
+        setAssistantLoading(false);
+      }
+    },
+    [activeDocMeta, aiAvailable, currentPage, pageModels]
+  );
+
+  // Search navigation
+  const jumpToSearchMatch = useCallback(
+    (nextIndex: number) => {
+      if (searchMatches.length === 0) return;
+      const wrapped = (nextIndex + searchMatches.length) % searchMatches.length;
+      setActiveSearchIndex(wrapped);
+      const hit = searchMatches[wrapped];
+      if (hit) {
+        setCurrentPage(hit.pageNumber);
+        setJumpToPageRequest({ page: hit.pageNumber, nonce: Date.now() });
+      }
+    },
+    [searchMatches]
+  );
+
+  // Keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+
+      if (isEditable) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handlePlayPause();
+      } else if (e.key === 'ArrowRight' && e.shiftKey) {
+        e.preventDefault();
+        handleNextParagraph();
+      } else if (e.key === 'ArrowLeft' && e.shiftKey) {
+        e.preventDefault();
+        handlePrevParagraph();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleNextParagraph, handlePlayPause, handlePrevParagraph]);
+
+  const totalSeconds = useMemo(
+    () => getTotalDurationSeconds(readingQueue, prefs.speed),
+    [readingQueue, prefs.speed]
+  );
+  const elapsedSeconds = useMemo(
+    () => getElapsedSeconds(readingQueue, activeQueueIndex, prefs.speed),
+    [readingQueue, activeQueueIndex, prefs.speed]
+  );
+
+  const sampleDocs = useMemo(() => libraryDocs.filter((d) => d.isSample), [libraryDocs]);
+
+  return (
+    <div className="flex h-screen flex-col overflow-hidden bg-[#EAEFF5] text-slate-900 dark:bg-[#080E1A] dark:text-slate-100">
+      {/* Drag-and-Drop Overlay */}
+      {isDraggingFile && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs">
+          <div className="rounded-xl border-2 border-dashed border-blue-400 bg-white px-10 py-8 text-center shadow-xl dark:bg-slate-900">
+            <FileUp className="mx-auto mb-3 h-8 w-8 text-blue-600 dark:text-blue-400" />
+            <div className="font-display text-lg font-bold text-slate-900 dark:text-white">
+              Drop PDF to open in SmartPDF
+            </div>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Text will be extracted for synchronized audio narration and saved locally.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Top Reading Toolbar */}
+      <TopBar
+        documentTitle={activeDocMeta?.title ?? null}
+        currentPage={currentPage}
+        pageCount={pdfDoc?.numPages ?? 0}
+        zoom={zoom}
+        theme={prefs.theme}
+        isOnline={isOnline}
+        isFullscreen={isFullscreen}
+        leftSidebarOpen={leftSidebarOpen}
+        rightSidebarOpen={rightSidebarOpen}
+        searchOpen={searchOpen}
+        searchQuery={searchQuery}
+        searchMatches={searchMatches}
+        activeSearchIndex={activeSearchIndex}
+        onToggleLeftSidebar={() =>
+          setLeftSidebarOpen((v) => {
+            const next = !v;
+            if (next && window.innerWidth < 1280) setRightSidebarOpen(false);
+            return next;
+          })
+        }
+        onToggleRightSidebar={() =>
+          setRightSidebarOpen((v) => {
+            const next = !v;
+            if (next && window.innerWidth < 1280) setLeftSidebarOpen(false);
+            return next;
+          })
+        }
+        onPageChange={handleJumpToPage}
+        onZoomChange={setZoom}
+        onFitWidth={() => setZoom(1.5)}
+        onToggleSearch={() => {
+          setSearchOpen((prev) => {
+            if (prev) setSearchQuery('');
+            return !prev;
+          });
+        }}
+        onSearchQueryChange={setSearchQuery}
+        onNextSearchMatch={() => jumpToSearchMatch(activeSearchIndex + 1)}
+        onPrevSearchMatch={() => jumpToSearchMatch(activeSearchIndex - 1)}
+        onToggleTheme={() =>
+          setPrefs((prev) => ({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' }))
+        }
+        onToggleFullscreen={handleToggleFullscreen}
+        onUploadFile={(file) => void handleUploadFile(file)}
+      />
+
+      {/* Error banner for invalid PDF upload */}
+      {docLoadError && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-800 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-200"
+        >
+          <span>{docLoadError}</span>
+          <button
+            type="button"
+            onClick={() => setDocLoadError(null)}
+            className="font-medium underline"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {/* 3-Pane Workspace: Left Navigation | Center PDF Viewer | Right Notes/Bookmarks/AI */}
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        <LeftSidebar
+          open={leftSidebarOpen}
+          onCloseMobile={() => {
+            if (window.innerWidth < 1024) setLeftSidebarOpen(false);
+          }}
+          pdfDoc={pdfDoc}
+          pageCount={pdfDoc?.numPages ?? 0}
+          currentPage={currentPage}
+          speakingPage={playbackStatus !== 'idle' ? (activeQueueItem?.pageNumber ?? null) : null}
+          checkpointPage={checkpoint?.pageNumber ?? null}
+          chapters={chapters}
+          libraryDocs={libraryDocs}
+          activeDocId={activeDocMeta?.id ?? null}
+          positionsByDoc={positionsByDoc}
+          onSelectPage={handleJumpToPage}
+          onReadChapter={handleReadChapter}
+          onOpenDocument={(id) => void openDocumentById(id)}
+          onDeleteDocument={(id) => void handleDeleteDocument(id)}
+          onUploadFile={(file) => void handleUploadFile(file)}
+        />
+
+        <PdfViewer
+          pdfDoc={pdfDoc}
+          activeDocMeta={activeDocMeta}
+          pageModels={pageModels}
+          zoom={zoom}
+          currentPage={currentPage}
+          jumpToPageRequest={jumpToPageRequest}
+          jumpToSentenceRequest={jumpToSentenceRequest}
+          activeSentenceId={activeSentenceId}
+          activeWordRect={activeWordRect}
+          isPlaying={playbackStatus === 'playing'}
+          isLoadingAudio={playbackStatus === 'loading'}
+          checkpoint={checkpoint}
+          searchMatches={searchMatches}
+          activeSearchMatchId={activeSearchMatch?.id ?? null}
+          resumePrompt={resumePrompt}
+          ocrLoadingPages={ocrLoadingPages}
+          ocrError={ocrError}
+          extractionProgress={extractionProgress}
+          sampleDocs={sampleDocs}
+          onVisiblePageChange={setCurrentPage}
+          onZoomChange={setZoom}
+          onClickSentence={handleClickSentence}
+          onReadParagraph={handleReadParagraph}
+          onReadPage={handleReadPage}
+          onReadSelection={handleReadSelection}
+          onQuoteToNote={(quote, pageNum) => {
+            setSelectedQuote(quote);
+            setCurrentPage(pageNum);
+            setRightSidebarOpen(true);
+          }}
+          onRunOcr={(pageNum) => void handleRunOcr(pageNum)}
+          onResumeReading={() => {
+            setResumePrompt(null);
+            speakFromQueueIndex(activeQueueIndex);
+          }}
+          onDismissResume={() => setResumePrompt(null)}
+          onJumpToCheckpoint={handleJumpToCheckpoint}
+          onResumeFromCheckpoint={handleResumeFromCheckpoint}
+          onClearCheckpoint={handleClearCheckpoint}
+          onUploadFile={(file) => void handleUploadFile(file)}
+          onOpenSampleDoc={(id) => void openDocumentById(id)}
+        />
+
+        <RightSidebar
+          open={rightSidebarOpen}
+          onCloseMobile={() => {
+            if (window.innerWidth < 1280) setRightSidebarOpen(false);
+          }}
+          activeDocTitle={activeDocMeta?.title ?? null}
+          currentPage={currentPage}
+          currentSentenceText={activeQueueItem?.text ?? ''}
+          selectedQuote={selectedQuote}
+          onClearSelectedQuote={() => setSelectedQuote('')}
+          bookmarks={bookmarks}
+          notes={notes}
+          aiAvailable={aiAvailable}
+          isOnline={isOnline}
+          localAiCapabilities={localAiCapabilities}
+          assistantMessages={assistantMessages}
+          assistantLoading={assistantLoading}
+          assistantError={assistantError}
+          onAddBookmark={(title) => void handleAddBookmark(title)}
+          onDeleteBookmark={(id) => void handleDeleteBookmark(id)}
+          onJumpToPage={handleJumpToPage}
+          onAddNote={(content, quote) => void handleAddNote(content, quote)}
+          onDeleteNote={(id) => void handleDeleteNote(id)}
+          onAskAssistant={(q) => void handleAskAssistant(q)}
+        />
+      </div>
+
+      {/* Persistent Bottom Audiobook Player */}
+      <AudioPlayerBar
+        status={playbackStatus}
+        hasReadableContent={readingQueue.length > 0}
+        currentPage={currentPage}
+        pageCount={pdfDoc?.numPages ?? 0}
+        activeParagraphNumber={activeQueueItem ? activeQueueItem.paragraphIndex + 1 : 0}
+        activeQueueIndex={activeQueueIndex}
+        queueLength={readingQueue.length}
+        elapsedSeconds={elapsedSeconds}
+        totalSeconds={totalSeconds}
+        speed={prefs.speed}
+        volume={prefs.volume}
+        pitch={prefs.pitch}
+        narrationStyle={prefs.narrationStyle}
+        readingMode={readingMode}
+        ttsProvider={prefs.ttsProvider}
+        aiAvailable={aiAvailable}
+        isOnline={isOnline}
+        browserVoices={browserVoices}
+        selectedBrowserVoiceURI={prefs.selectedBrowserVoiceURI}
+        aiVoices={aiVoices}
+        selectedAiVoice={prefs.selectedAiVoice}
+        languageFilter={prefs.languageFilter}
+        genderFilter={prefs.genderFilter}
+        previewingVoice={previewingVoice}
+        speechError={speechError}
+        wordHighlightActive={wordBoundarySeen}
+        checkpoint={checkpoint}
+        onPlayPause={handlePlayPause}
+        onStop={handleStopNarration}
+        onPrevParagraph={handlePrevParagraph}
+        onNextParagraph={handleNextParagraph}
+        onPrevPage={handleAudioPrevPage}
+        onNextPage={handleAudioNextPage}
+        onSeekIndex={handleSeekIndex}
+        onSpeedChange={handleSpeedChange}
+        onVolumeChange={handleVolumeChange}
+        onPitchChange={handlePitchChange}
+        onNarrationStyleChange={handleNarrationStyleChange}
+        onReadingModeChange={setReadingMode}
+        onProviderChange={handleProviderChange}
+        onSelectBrowserVoice={handleSelectBrowserVoice}
+        onSelectAiVoice={handleSelectAiVoice}
+        onLanguageFilterChange={(lang) => setPrefs((prev) => ({ ...prev, languageFilter: lang }))}
+        onGenderFilterChange={(gender: VoiceGender) =>
+          setPrefs((prev) => ({ ...prev, genderFilter: gender }))
+        }
+        onPreviewVoice={() => void handlePreviewVoice()}
+        onDismissError={() => setSpeechError(null)}
+        onJumpToCheckpoint={handleJumpToCheckpoint}
+      />
+    </div>
+  );
+}

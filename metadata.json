@@ -1,0 +1,6 @@
+{
+  "name": "SmartPDF — AI-Powered PDF Reader & Audiobook",
+  "description": "Read PDF documents and listen to them aloud with synchronized sentence highlighting, Web Speech synthesis, neural AI narration, OCR for scanned PDFs, bookmarks, and notes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

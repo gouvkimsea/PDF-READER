@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="mbg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E40AF" />
+      <stop offset="100%" stop-color="#1D4ED8" />
+    </linearGradient>
+  </defs>
+  <!-- Full-bleed background for Android maskable safe zone -->
+  <rect width="512" height="512" fill="url(#mbg)" />
+  <!-- Emblem scaled safely inside central 72% circle (14% padding on all sides) -->
+  <g transform="translate(72, 72) scale(0.71875)">
+    <path d="M138 104h156l80 80v224a24 24 0 0 1-24 24H138a24 24 0 0 1-24-24V128a24 24 0 0 1 24-24z" fill="#FFFFFF" />
+    <path d="M294 104v56a24 24 0 0 0 24 24h56z" fill="#BFDBFE" />
+    <rect x="158" y="196" width="128" height="20" rx="10" fill="#1E293B" />
+    <rect x="158" y="236" width="172" height="16" rx="8" fill="#94A3B8" />
+    <rect x="158" y="268" width="144" height="16" rx="8" fill="#94A3B8" />
+    <rect x="154" y="308" width="184" height="72" rx="18" fill="#EFF6FF" />
+    <rect x="184" y="334" width="14" height="20" rx="7" fill="#1D4ED8" />
+    <rect x="210" y="322" width="14" height="44" rx="7" fill="#1D4ED8" />
+    <rect x="236" y="316" width="14" height="56" rx="7" fill="#059669" />
+    <rect x="262" y="324" width="14" height="40" rx="7" fill="#1D4ED8" />
+    <rect x="288" y="334" width="14" height="20" rx="7" fill="#1D4ED8" />
+  </g>
+</svg>
