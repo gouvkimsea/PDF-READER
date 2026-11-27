@@ -6,6 +6,13 @@ import {
   rankBrowserVoiceQuality,
 } from '../voiceUtils';
 import type { SpeakCallbacks, SpeakRequest, TTSProvider } from './types';
+import {
+  buildWordTimingTimeline,
+  estimateSentenceDurationMs,
+  extractWordRangesFromText,
+  findWordAtTime,
+  mapSpokenBoundaryToOriginalCharIndex,
+} from './wordSync';
 
 export class BrowserSpeechEngine implements TTSProvider {
   readonly id = 'browser' as const;
@@ -19,6 +26,10 @@ export class BrowserSpeechEngine implements TTSProvider {
   private voiceListeners = new Set<(voices: BrowserVoiceOption[]) => void>();
   private voicesBound = false;
   private startWatchdog: number | null = null;
+  private fallbackWordTimer: number | null = null;
+  private fallbackDelayTimer: number | null = null;
+  private fallbackStartMs = 0;
+  private fallbackAccumulatedMs = 0;
   private targetVolume = 1;
 
   constructor() {
@@ -98,11 +109,24 @@ export class BrowserSpeechEngine implements TTSProvider {
     }
   }
 
+  private clearWordFallbackTimers(): void {
+    if (this.fallbackDelayTimer !== null) {
+      window.clearTimeout(this.fallbackDelayTimer);
+      this.fallbackDelayTimer = null;
+    }
+    if (this.fallbackWordTimer !== null) {
+      window.clearInterval(this.fallbackWordTimer);
+      this.fallbackWordTimer = null;
+    }
+  }
+
   stop(): void {
     this.sessionToken++;
     this.isPausedState = false;
     this.activeUtterance = null;
     this.clearWatchdog();
+    this.clearWordFallbackTimers();
+    this.fallbackAccumulatedMs = 0;
     if (this.isSupported()) {
       try {
         window.speechSynthesis.cancel();
@@ -114,6 +138,9 @@ export class BrowserSpeechEngine implements TTSProvider {
 
   pause(): void {
     if (!this.isSupported()) return;
+    if (!this.isPausedState && this.fallbackWordTimer !== null) {
+      this.fallbackAccumulatedMs += Math.max(0, performance.now() - this.fallbackStartMs);
+    }
     this.isPausedState = true;
     try {
       if (window.speechSynthesis.speaking && !window.speechSynthesis.paused) {
@@ -126,6 +153,9 @@ export class BrowserSpeechEngine implements TTSProvider {
 
   resume(): void {
     if (!this.isSupported()) return;
+    if (this.isPausedState && this.fallbackWordTimer !== null) {
+      this.fallbackStartMs = performance.now();
+    }
     this.isPausedState = false;
     try {
       if (window.speechSynthesis.paused) {
@@ -168,19 +198,56 @@ export class BrowserSpeechEngine implements TTSProvider {
 
     const selectedVoice = this.resolveRawVoice(request.voiceId);
     const hasNoVoices = this.getNormalizedVoices().length === 0;
-    const rawTrimmed = request.text.trim();
-    const offsetsDirectlyAligned = naturalText === rawTrimmed;
+    const originalWords = extractWordRangesFromText(request.text);
+    const sentenceTimeline = buildWordTimingTimeline(
+      originalWords,
+      estimateSentenceDurationMs(request.text, request.rate || 1.0)
+    );
 
     await new Promise((resolve) => window.setTimeout(resolve, 20));
     if (token !== this.sessionToken) return;
 
     let startedNotified = false;
+    let sawNativeBoundary = false;
+    let lastFallbackWordIndex = -1;
+    this.fallbackAccumulatedMs = 0;
+
+    const startWordFallback = () => {
+      if (
+        token !== this.sessionToken ||
+        sawNativeBoundary ||
+        sentenceTimeline.length === 0 ||
+        this.fallbackWordTimer !== null
+      ) {
+        return;
+      }
+
+      const emitCurrent = () => {
+        if (token !== this.sessionToken || sawNativeBoundary) {
+          this.clearWordFallbackTimers();
+          return;
+        }
+        if (this.isPausedState) return;
+        const elapsedMs =
+          this.fallbackAccumulatedMs + Math.max(0, performance.now() - this.fallbackStartMs);
+        const entry = findWordAtTime(sentenceTimeline, elapsedMs);
+        if (entry && entry.wordIndex !== lastFallbackWordIndex) {
+          lastFallbackWordIndex = entry.wordIndex;
+          callbacks.onWordBoundary?.(entry.startChar, entry.endChar - entry.startChar);
+        }
+      };
+
+      this.fallbackStartMs = performance.now();
+      emitCurrent();
+      this.fallbackWordTimer = window.setInterval(emitCurrent, 45);
+    };
 
     const speakChunkAt = (chunkIdx: number) => {
       if (token !== this.sessionToken) return;
       if (chunkIdx >= chunks.length) {
         this.activeUtterance = null;
         this.clearWatchdog();
+        this.clearWordFallbackTimers();
         callbacks.onEnd?.();
         return;
       }
@@ -208,24 +275,37 @@ export class BrowserSpeechEngine implements TTSProvider {
         if (!startedNotified) {
           startedNotified = true;
           callbacks.onStart?.();
+          if (originalWords.length > 0) {
+            callbacks.onWordBoundary?.(originalWords[0].startChar, originalWords[0].text.length);
+            if (!sawNativeBoundary && this.fallbackDelayTimer === null) {
+              this.fallbackDelayTimer = window.setTimeout(() => {
+                this.fallbackDelayTimer = null;
+                startWordFallback();
+              }, 220);
+            }
+          }
         }
       };
 
       utterance.onboundary = (event: SpeechSynthesisEvent) => {
         if (token !== this.sessionToken) return;
-        // Only emit word-level highlighting when browser sends verified word boundary events
-        // and character offsets align accurately with the visible PDF sentence
         if (
-          offsetsDirectlyAligned &&
-          event.name === 'word' &&
+          (event.name === 'word' || !event.name) &&
           typeof event.charIndex === 'number' &&
           event.charIndex >= 0
         ) {
+          sawNativeBoundary = true;
+          this.clearWordFallbackTimers();
+          const mappedCharIndex = mapSpokenBoundaryToOriginalCharIndex(
+            naturalText,
+            request.text,
+            chunk.offset + event.charIndex
+          );
           const charLen =
             typeof (event as SpeechSynthesisEvent & { charLength?: number }).charLength === 'number'
               ? (event as SpeechSynthesisEvent & { charLength?: number }).charLength
               : undefined;
-          callbacks.onWordBoundary?.(chunk.offset + event.charIndex, charLen);
+          callbacks.onWordBoundary?.(mappedCharIndex, charLen);
         }
       };
 
@@ -240,6 +320,7 @@ export class BrowserSpeechEngine implements TTSProvider {
         if (token !== this.sessionToken || chunkSettled) return;
         chunkSettled = true;
         this.clearWatchdog();
+        this.clearWordFallbackTimers();
         if (event.error === 'canceled' || event.error === 'interrupted') {
           return;
         }

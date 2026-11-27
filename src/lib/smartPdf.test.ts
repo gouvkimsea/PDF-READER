@@ -46,6 +46,14 @@ import {
   interpolateFadeVolume,
   VolumeFadeController,
 } from './tts/volumeFade';
+import {
+  buildWordTimingTimeline,
+  estimateSentenceDurationMs,
+  extractWordRangesFromText,
+  findWordAtTime,
+  findWordBoxByCharIndex,
+  mapSpokenBoundaryToOriginalCharIndex,
+} from './tts/wordSync';
 import type { RawTextSpan } from '../types';
 
 test('splitSentenceRanges respects abbreviations, decimals, and closing quotes', () => {
@@ -416,5 +424,45 @@ test('VolumeFadeController fades out before pausing and smoothly reverses on mid
   assert.equal(currentVolume, 0);
   assert.equal(controller.isActive(), false);
 });
+
+test('wordSync builds monotonic timeline and aligns spoken boundaries back to original WordBoxes', () => {
+  const sentence = '• Audio comprehension, in practice, feels calm.';
+  const words = extractWordRangesFromText(sentence);
+  assert.equal(words.length, 7);
+
+  const estMs = estimateSentenceDurationMs(sentence, 1.0);
+  assert.ok(estMs > 1000);
+  const fastMs = estimateSentenceDurationMs(sentence, 2.0);
+  assert.ok(fastMs < estMs);
+
+  const timeline = buildWordTimingTimeline(words, 2000);
+  assert.equal(timeline.length, words.length);
+  assert.equal(timeline[0].startMs, 0);
+  assert.equal(timeline[timeline.length - 1].endMs, 2000);
+  for (let i = 1; i < timeline.length; i++) {
+    assert.ok(timeline[i].startMs >= timeline[i - 1].startMs);
+    assert.ok(timeline[i].endMs > timeline[i].startMs);
+  }
+
+  assert.equal(findWordAtTime(timeline, 0)?.text, '•');
+  assert.equal(findWordAtTime(timeline, 1999)?.text, 'calm.');
+
+  // Spoken text had leading bullet stripped by prepareTextForNaturalSpeech
+  const spoken = 'Audio comprehension, in practice, feels calm.';
+  const mappedStart = mapSpokenBoundaryToOriginalCharIndex(spoken, sentence, 0);
+  assert.equal(sentence.slice(mappedStart, mappedStart + 5), 'Audio');
+
+  const mappedLast = mapSpokenBoundaryToOriginalCharIndex(spoken, sentence, spoken.indexOf('calm'));
+  assert.equal(sentence.slice(mappedLast, mappedLast + 4), 'calm');
+
+  // WordBox lookup handles exact hits and whitespace offsets gracefully
+  const sampleBoxes = words.map((w) => ({
+    ...w,
+    rect: { x: 0.1, y: 0.1, w: 0.05, h: 0.02 },
+  }));
+  assert.equal(findWordBoxByCharIndex(sampleBoxes, sentence.indexOf('practice'))?.text, 'practice,');
+  assert.equal(findWordBoxByCharIndex(sampleBoxes, sentence.indexOf('in') - 1)?.text, 'in');
+});
+
 
 

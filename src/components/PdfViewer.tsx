@@ -36,6 +36,7 @@ interface PdfViewerProps {
   jumpToSentenceRequest: { sentenceId: string; pageNumber: number; nonce: number } | null;
   activeSentenceId: string | null;
   activeWordRect: NormalizedRect | null;
+  activeWordRange: { startChar: number; endChar: number } | null;
   isPlaying: boolean;
   isLoadingAudio: boolean;
   checkpoint: ReadingCheckpoint | null;
@@ -71,6 +72,7 @@ interface PdfPageCanvasProps {
   zoom: number;
   activeSentenceId: string | null;
   activeWordRect: NormalizedRect | null;
+  activeWordRange: { startChar: number; endChar: number } | null;
   isPlaying: boolean;
   isLoadingAudio: boolean;
   checkpoint: ReadingCheckpoint | null;
@@ -94,6 +96,7 @@ function PdfPageView({
   zoom = 1.5,
   activeSentenceId,
   activeWordRect,
+  activeWordRange,
   isPlaying,
   isLoadingAudio,
   checkpoint,
@@ -420,12 +423,12 @@ function PdfPageView({
               );
             })()}
 
-            {/* Verified Word-Level Boundary Highlight (rendered ONLY when Web Speech fires reliable word events) */}
+            {/* Word-Level Blue Highlight on each spoken word */}
             {activeSentenceOnThisPage && activeWordRect && (
               <div
                 aria-hidden="true"
                 data-testid="active-word-highlight"
-                className="pdf-word-active pointer-events-none absolute transition-all duration-75"
+                className="pdf-word-active pointer-events-none absolute z-10 transition-all duration-75"
                 style={{
                   left: `${activeWordRect.x * 100}%`,
                   top: `${activeWordRect.y * 100}%`,
@@ -467,6 +470,12 @@ function PdfPageView({
                       showCheckpointMarker && checkpointSentenceOnThisPage?.id === s.id
                     );
                     const isActive = s.id === activeSentenceId && !isCheckpoint;
+                    const showWordSpan =
+                      s.id === activeSentenceId &&
+                      activeWordRange &&
+                      activeWordRange.endChar > activeWordRange.startChar &&
+                      activeWordRange.startChar < s.text.length;
+
                     return (
                       <button
                         key={s.id}
@@ -482,7 +491,20 @@ function PdfPageView({
                               : 'hover:bg-blue-50 dark:hover:bg-blue-950/40'
                         }`}
                       >
-                        {s.text}
+                        {showWordSpan ? (
+                          <>
+                            {s.text.slice(0, activeWordRange.startChar)}
+                            <span
+                              data-testid="active-word-highlight"
+                              className="pdf-word-active inline-block px-0.5 text-slate-950 dark:text-white"
+                            >
+                              {s.text.slice(activeWordRange.startChar, activeWordRange.endChar)}
+                            </span>
+                            {s.text.slice(activeWordRange.endChar)}
+                          </>
+                        ) : (
+                          s.text
+                        )}
                       </button>
                     );
                   })}
@@ -506,6 +528,7 @@ export function PdfViewer({
   jumpToSentenceRequest,
   activeSentenceId,
   activeWordRect,
+  activeWordRange,
   isPlaying,
   isLoadingAudio,
   checkpoint,
@@ -853,6 +876,7 @@ export function PdfViewer({
               zoom={zoom}
               activeSentenceId={activeSentenceId}
               activeWordRect={activeWordRect}
+              activeWordRange={activeWordRange}
               isPlaying={isPlaying}
               isLoadingAudio={isLoadingAudio}
               checkpoint={checkpoint}

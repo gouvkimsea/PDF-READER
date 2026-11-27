@@ -58,6 +58,7 @@ import {
 import { buildOcrPageModel, detectChaptersFromPages } from './lib/textExtraction';
 import { GeminiNeuralVoiceEngine } from './lib/tts/aiVoiceEngine';
 import { BrowserSpeechEngine } from './lib/tts/browserSpeechEngine';
+import { extractWordRangesFromText, findWordBoxByCharIndex } from './lib/tts/wordSync';
 import {
   clampSpeed,
   getInterSentencePauseMs,
@@ -173,6 +174,7 @@ export default function App() {
   const [readingMode, setReadingMode] = useState<ReadingMode>('document');
   const [activeQueueIndex, setActiveQueueIndex] = useState<number>(0);
   const [activeWordRect, setActiveWordRect] = useState<NormalizedRect | null>(null);
+  const [activeWordRange, setActiveWordRange] = useState<{ startChar: number; endChar: number } | null>(null);
   const [wordBoundarySeen, setWordBoundarySeen] = useState(false);
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState(false);
@@ -406,6 +408,7 @@ export default function App() {
     aiEngineRef.current?.stop();
     setPlaybackStatus('idle');
     setActiveWordRect(null);
+    setActiveWordRange(null);
     setWordBoundarySeen(false);
   }, []);
 
@@ -454,6 +457,7 @@ export default function App() {
         if (stepIndex < 0 || stepIndex >= currentQueue.length || stepIndex > modeEndIndexRef.current) {
           setPlaybackStatus('idle');
           setActiveWordRect(null);
+          setActiveWordRange(null);
           return;
         }
 
@@ -461,6 +465,7 @@ export default function App() {
         setActiveQueueIndex(stepIndex);
         activeQueueIndexRef.current = stepIndex;
         setActiveWordRect(null);
+        setActiveWordRange(null);
         setWordBoundarySeen(false);
         setCurrentPage(item.pageNumber);
 
@@ -512,16 +517,30 @@ export default function App() {
               if (runId !== playRunIdRef.current) return;
               setPlaybackStatus('playing');
             },
-            onWordBoundary: (charIndex) => {
+            onWordBoundary: (charIndex, charLength) => {
               if (runId !== playRunIdRef.current) return;
               const sentenceObj = sentenceByIdRef.current.get(item.sentenceId);
-              if (!sentenceObj || sentenceObj.words.length === 0) return;
-              const matchedWord = sentenceObj.words.find(
-                (w) => charIndex >= w.startChar && charIndex < w.endChar
-              );
-              if (matchedWord) {
+              if (!sentenceObj) return;
+              if (sentenceObj.words.length > 0) {
+                const matchedWord = findWordBoxByCharIndex(sentenceObj.words, charIndex);
+                if (matchedWord) {
+                  setWordBoundarySeen(true);
+                  setActiveWordRect(matchedWord.rect);
+                  setActiveWordRange({ startChar: matchedWord.startChar, endChar: matchedWord.endChar });
+                }
+                return;
+              }
+              const ocrWords = extractWordRangesFromText(sentenceObj.text);
+              const matchedRange =
+                ocrWords.find((w) => charIndex >= w.startChar && charIndex < w.endChar) ??
+                ocrWords.find((w) => w.startChar >= charIndex) ??
+                null;
+              if (matchedRange) {
                 setWordBoundarySeen(true);
-                setActiveWordRect(matchedWord.rect);
+                setActiveWordRange({ startChar: matchedRange.startChar, endChar: matchedRange.endChar });
+              } else if (typeof charLength === 'number' && charLength > 0) {
+                setWordBoundarySeen(true);
+                setActiveWordRange({ startChar: charIndex, endChar: charIndex + charLength });
               }
             },
             onEnd: () => {
@@ -531,6 +550,7 @@ export default function App() {
                 lockCheckpointAtIndex(stepIndex);
                 setPlaybackStatus('idle');
                 setActiveWordRect(null);
+                setActiveWordRange(null);
                 return;
               }
               // Insert natural human breathing pause between sentences, paragraphs, and pages
@@ -1723,6 +1743,7 @@ export default function App() {
           jumpToSentenceRequest={jumpToSentenceRequest}
           activeSentenceId={activeSentenceId}
           activeWordRect={activeWordRect}
+          activeWordRange={activeWordRange}
           isPlaying={playbackStatus === 'playing'}
           isLoadingAudio={playbackStatus === 'loading'}
           checkpoint={checkpoint}

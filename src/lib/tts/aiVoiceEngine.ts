@@ -8,6 +8,13 @@ import {
   DEFAULT_RESUME_FADE_IN_MS,
   VolumeFadeController,
 } from './volumeFade';
+import {
+  buildWordTimingTimeline,
+  estimateSentenceDurationMs,
+  extractWordRangesFromText,
+  findWordAtTime,
+  type WordTimingEntry,
+} from './wordSync';
 
 function hashText(input: string): string {
   let hash = 2166136261;
@@ -48,6 +55,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
   private isFadingOutToPause = false;
   private endedDuringPause = false;
   private pendingOnEnd: (() => void) | null = null;
+  private wordSyncInterval: number | null = null;
   private fadeController = new VolumeFadeController({
     readVolume: () => this.activeAudio?.volume ?? this.targetVolume,
     applyVolume: (vol) => {
@@ -136,7 +144,15 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
     }
   }
 
+  private stopWordSync(): void {
+    if (this.wordSyncInterval !== null) {
+      window.clearInterval(this.wordSyncInterval);
+      this.wordSyncInterval = null;
+    }
+  }
+
   private cleanupAudio(): void {
+    this.stopWordSync();
     this.fadeController.cancel();
     if (this.activeAudio) {
       this.activeAudio.onended = null;
@@ -300,15 +316,54 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
       this.activeObjectUrl = objectUrl;
       this.activeAudio = audio;
 
+      const originalWords = extractWordRangesFromText(request.text);
+      let cachedTimelineDuration = -1;
+      let cachedTimeline: WordTimingEntry[] = [];
+      let lastEmittedWordIndex = -1;
+
+      const emitWordAtCurrentTime = () => {
+        if (token !== this.sessionToken || originalWords.length === 0) return;
+        const durationMs =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration * 1000
+            : estimateSentenceDurationMs(cleanText, 1.0);
+        if (Math.abs(durationMs - cachedTimelineDuration) > 25 || cachedTimeline.length === 0) {
+          cachedTimelineDuration = durationMs;
+          cachedTimeline = buildWordTimingTimeline(originalWords, durationMs);
+        }
+        const entry = findWordAtTime(cachedTimeline, audio.currentTime * 1000);
+        if (entry && entry.wordIndex !== lastEmittedWordIndex) {
+          lastEmittedWordIndex = entry.wordIndex;
+          callbacks.onWordBoundary?.(entry.startChar, entry.endChar - entry.startChar);
+        }
+      };
+
+      const ensureWordSyncLoop = () => {
+        if (this.wordSyncInterval !== null || originalWords.length === 0) return;
+        this.wordSyncInterval = window.setInterval(() => {
+          if (token !== this.sessionToken || this.activeAudio !== audio) {
+            this.stopWordSync();
+            return;
+          }
+          if (audio.paused || audio.ended) return;
+          emitWordAtCurrentTime();
+        }, 30);
+      };
+
       let hasStarted = false;
       audio.onplay = () => {
-        if (token !== this.sessionToken || hasStarted) return;
-        hasStarted = true;
-        callbacks.onStart?.();
+        if (token !== this.sessionToken) return;
+        emitWordAtCurrentTime();
+        ensureWordSyncLoop();
+        if (!hasStarted) {
+          hasStarted = true;
+          callbacks.onStart?.();
+        }
       };
 
       audio.onended = () => {
         if (token !== this.sessionToken) return;
+        this.stopWordSync();
         if (this.isPausedState || this.isFadingOutToPause) {
           this.isFadingOutToPause = false;
           this.endedDuringPause = true;
