@@ -123,7 +123,7 @@ interface MappedSegment {
   origEnd: number;
 }
 
-class MappedTextBuilder {
+export class MappedTextBuilder {
   private segments: MappedSegment[];
 
   constructor(initialText: string) {
@@ -246,6 +246,66 @@ export function buildNaturalSpeechMap(rawText: string): SpeechTextMap {
   builder.replaceAll(/\s+--\s+/, () => ', ');
   builder.replaceAll(/\s*—\s*/, () => ', ');
   builder.replaceAll(/\s*–\s*/, () => ' to ');
+
+  // Expand ISO dates (YYYY-MM-DD -> Month D, YYYY), currencies, temperatures, and common symbols
+  const monthNames = [
+    '',
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
+  builder.replaceAll(/\b((?:19|20)\d{2})-(0?[1-9]|1[0-2])-(0?[1-9]|[12]\d|3[01])\b/, (m) => {
+    const month = monthNames[Number(m[2])];
+    return month ? `${month} ${Number(m[3])}, ${m[1]}` : m[0];
+  });
+  builder.replaceAll(/([€£$])\s*(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d{2}))?\b/, (m) => {
+    const sym = m[1];
+    const wholeRaw = m[2];
+    const centsRaw = m[3];
+    const wholeNum = Number(wholeRaw.replace(/,/g, ''));
+    const units =
+      sym === '$'
+        ? ['dollar', 'dollars', 'cent', 'cents']
+        : sym === '€'
+          ? ['euro', 'euros', 'cent', 'cents']
+          : ['pound', 'pounds', 'penny', 'pence'];
+    let out = `${wholeRaw} ${wholeNum === 1 ? units[0] : units[1]}`;
+    if (centsRaw !== undefined) {
+      const c = Number(centsRaw);
+      if (c > 0) {
+        out += ` and ${c} ${c === 1 ? units[2] : units[3]}`;
+      }
+    }
+    return out;
+  });
+  builder.replaceAll(/\b24\/7\b/, () => 'twenty-four seven');
+  builder.replaceAll(/(\d+(?:\.\d+)?)\s*°\s*([CFcf])\b/, (m) => {
+    return `${m[1]} degrees ${m[2].toUpperCase() === 'C' ? 'Celsius' : 'Fahrenheit'}`;
+  });
+  builder.replaceAll(/\s*(?:->|=>|→)\s*/, () => ' to ');
+
+  // Prevent eSpeak sentence-break drops on common titles & abbreviations
+  builder.replaceAll(/\bDr\.\s+/i, () => 'Doctor ');
+  builder.replaceAll(/\bProf\.\s+/i, () => 'Professor ');
+  builder.replaceAll(/\bMr\.\s+/i, () => 'Mister ');
+  builder.replaceAll(/\bMrs\.\s+/i, () => 'Misses ');
+  builder.replaceAll(/\be\.g\.,?\s*/i, () => 'for example, ');
+  builder.replaceAll(/\bi\.e\.,?\s*/i, () => 'that is, ');
+  builder.replaceAll(/\bvs\.?\s+/i, () => 'versus ');
+  builder.replaceAll(/\betc\./i, () => 'etcetera');
+  builder.replaceAll(/\bFig\.\s*(\d+)/i, (m) => `Figure ${m[1]}`);
+  builder.replaceAll(/\bNo\.\s*(\d+)/i, (m) => `Number ${m[1]}`);
+  builder.replaceAll(/(?<=\w)\s*\.{3}\s*(?=\w)/, () => ', ');
+  builder.replaceAll(/(?:\?!|!\?)+/, () => '?');
 
   // Replace ampersand between words with "and" without overwriting adjacent word characters
   builder.replaceAll(

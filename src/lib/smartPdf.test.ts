@@ -1543,5 +1543,17 @@ test('Large 450-page PDF extraction, queue construction, range lookup, and rende
   assert.ok(loc.rects.length >= 1);
 });
 
+test('buildNaturalSpeechMap normalizes dates, currency, and titles without breaking word offsets', () => {
+  const orig = 'On 2026-11-28, Dr. Smith paid $50 for R&D updates.';
+  const map = buildNaturalSpeechMap(orig);
+  assert.equal(map.spokenText, 'On November 28, 2026, Doctor Smith paid 50 dollars for R and D updates.');
+
+  for (const word of ['Smith', 'paid', 'updates']) {
+    const idx = map.spokenText.indexOf(word);
+    const mapped = mapSpokenRangeToOriginal(map, idx, word.length);
+    assert.equal(orig.slice(mapped.start, mapped.end), word);
+  }
+});
+
 
 

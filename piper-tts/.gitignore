@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+cache/
+output/
+training_projects/
+models/*.onnx
+models/*.onnx.json
+models/.ort_cache/
+models/.staging/
+models/voice_settings.json
+models/catalog_cache.json
+frontend/node_modules/
+frontend/dist/

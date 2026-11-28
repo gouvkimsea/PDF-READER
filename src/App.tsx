@@ -1,10 +1,39 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FileUp } from 'lucide-react';
 import { AudioPlayerBar } from './components/AudioPlayerBar';
+import { DashboardNav } from './components/DashboardNav';
 import { LeftSidebar } from './components/LeftSidebar';
 import { PdfViewer } from './components/PdfViewer';
 import { RightSidebar } from './components/RightSidebar';
 import { TopBar } from './components/TopBar';
+import { TextToSpeechSection } from './components/sections/TextToSpeechSection';
+
+const VoiceTrainingModal = lazy(() =>
+  import('./components/VoiceTrainingModal').then((m) => ({ default: m.VoiceTrainingModal }))
+);
+const AudioLibrarySection = lazy(() =>
+  import('./components/sections/AudioLibrarySection').then((m) => ({
+    default: m.AudioLibrarySection,
+  }))
+);
+const GenerationHistorySection = lazy(() =>
+  import('./components/sections/GenerationHistorySection').then((m) => ({
+    default: m.GenerationHistorySection,
+  }))
+);
+const PerformanceSection = lazy(() =>
+  import('./components/sections/PerformanceSection').then((m) => ({
+    default: m.PerformanceSection,
+  }))
+);
+const SettingsSection = lazy(() =>
+  import('./components/sections/SettingsSection').then((m) => ({ default: m.SettingsSection }))
+);
+const VoiceLibrarySection = lazy(() =>
+  import('./components/sections/VoiceLibrarySection').then((m) => ({
+    default: m.VoiceLibrarySection,
+  }))
+);
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 import {
   buildOfflineLocalExcerptAnswer,
@@ -18,6 +47,7 @@ import {
   type LoadedPdfDocument,
 } from './lib/pdfService';
 import {
+  buildIntelligentReadingQueue,
   buildReadingQueue,
   computeReadingProgress,
   createCheckpointFromEntry,
@@ -29,12 +59,16 @@ import {
   getNextParagraphIndex,
   getPrevParagraphIndex,
   getTotalDurationSeconds,
+  resolveSkipTargetInQueue,
   searchInPages,
 } from './lib/readingQueue';
 import { createSampleDocuments } from './lib/samplePdfGenerator';
 import {
+  appendGenerationHistory,
+  clearGenerationHistory,
   deleteBookmark,
   deleteDocument,
+  deleteGenerationHistoryEntry,
   deleteNote,
   EXTRACTION_CACHE_VERSION,
   getCachedExtractedText,
@@ -45,6 +79,7 @@ import {
   listBookmarks,
   listDocumentMetas,
   listNotes,
+  loadGenerationHistory,
   loadPreferences,
   loadPreferencesFromDB,
   saveBookmark,
@@ -57,8 +92,13 @@ import {
   updateDocumentMeta,
 } from './lib/storage';
 import { buildOcrPageModel, detectChaptersFromPages, locateSentenceRange } from './lib/textExtraction';
+import { AudioSyncSession } from './lib/tts/audioSyncSession';
+import { resolveLocalVoiceSelection } from './lib/languageDetection';
 import { GeminiNeuralVoiceEngine } from './lib/tts/aiVoiceEngine';
 import { BrowserSpeechEngine } from './lib/tts/browserSpeechEngine';
+import { loadCachedPiperVoices, PiperVoiceEngine } from './lib/tts/piperVoiceEngine';
+import { TTSProviderManager } from './lib/tts/providerManager';
+import type { TTSProvider } from './lib/tts/types';
 import { WordHighlightStore } from './lib/tts/wordHighlightStore';
 import { extractWordRangesFromText, findWordBoxByCharIndex } from './lib/tts/wordSync';
 import {
@@ -73,17 +113,25 @@ import type {
   BookmarkItem,
   BrowserVoiceOption,
   ChapterItem,
+  DashboardSection,
+  GenerationHistoryEntry,
   NarrationStyleId,
   NormalizedRect,
   PageTextModel,
   ParagraphItem,
+  PiperBackendMetrics,
+  PiperVoiceCatalogItem,
+  PiperVoiceOption,
+  PiperVoiceValidationResult,
   PlaybackStatus,
   ReadingCheckpoint,
   ReadingMode,
   ReadingNoteItem,
   ReadingPositionState,
+  ReadingQueueEntry,
   SentenceItem,
   SourceSpanSlice,
+  SpokenContentPreferences,
   StoredDocumentMeta,
   TTSProviderId,
   UserPreferences,
@@ -106,6 +154,50 @@ export default function App() {
   }, [isOnline]);
 
   const [prefs, setPrefs] = useState<UserPreferences>(() => loadPreferences());
+  const [activeSection, setActiveSection] = useState<DashboardSection>(() => {
+    try {
+      const saved = localStorage.getItem('piper_studio_active_section_v1');
+      if (
+        saved === 'tts' ||
+        saved === 'reader' ||
+        saved === 'voices' ||
+        saved === 'audio' ||
+        saved === 'history' ||
+        saved === 'performance' ||
+        saved === 'settings'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access failures
+    }
+    return 'tts';
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem('piper_studio_active_section_v1', activeSection);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [activeSection]);
+  const activeSectionRef = useRef<DashboardSection>(activeSection);
+  activeSectionRef.current = activeSection;
+
+  const [generationHistory, setGenerationHistory] = useState<GenerationHistoryEntry[]>(() =>
+    loadGenerationHistory()
+  );
+  const [backendMetrics, setBackendMetrics] = useState<PiperBackendMetrics | null>(null);
+  const [refreshingMetrics, setRefreshingMetrics] = useState(false);
+  const [performanceAutoRefresh, setPerformanceAutoRefresh] = useState(true);
+  const [, setTelemetryTick] = useState(0);
+  const appStartedAtRef = useRef<number>(Date.now());
+  const [ttsPrefillRequest, setTtsPrefillRequest] = useState<{
+    nonce: number;
+    text: string;
+    voiceId?: string;
+    speed?: number;
+    autoPlay?: boolean;
+  } | null>(null);
   const [localAiCapabilities, setLocalAiCapabilities] = useState<LocalAICapabilities | null>(null);
   const [extractionProgress, setExtractionProgress] = useState<{
     extracted: number;
@@ -163,13 +255,44 @@ export default function App() {
     progressPercent: number;
   } | null>(null);
 
-  // Audio / TTS state
+  // Audio / TTS state managed via centralized TTSProviderManager (Piper primary default)
   const browserEngineRef = useRef<BrowserSpeechEngine | null>(null);
+  const piperEngineRef = useRef<PiperVoiceEngine | null>(null);
   const aiEngineRef = useRef<GeminiNeuralVoiceEngine | null>(null);
+  const providerManagerRef = useRef<TTSProviderManager | null>(null);
   if (!browserEngineRef.current) browserEngineRef.current = new BrowserSpeechEngine();
+  if (!piperEngineRef.current) piperEngineRef.current = new PiperVoiceEngine();
   if (!aiEngineRef.current) aiEngineRef.current = new GeminiNeuralVoiceEngine();
+  if (!providerManagerRef.current) {
+    providerManagerRef.current = new TTSProviderManager({
+      piperEngine: piperEngineRef.current,
+      browserEngine: browserEngineRef.current,
+      externalProviders: [
+        {
+          id: 'gemini',
+          label: 'AI Cloud (Opt-In)',
+          kind: 'external-cloud',
+          provider: aiEngineRef.current,
+        },
+      ],
+    });
+  }
+
+  const [piperApiKey, setPiperApiKey] = useState<string>(() => piperEngineRef.current?.getApiKey() ?? '');
+  const handleChangePiperApiKey = useCallback((nextKey: string) => {
+    piperEngineRef.current?.setApiKey(nextKey);
+    setPiperApiKey(piperEngineRef.current?.getApiKey() ?? nextKey.trim());
+  }, []);
 
   const [browserVoices, setBrowserVoices] = useState<BrowserVoiceOption[]>([]);
+  const [piperAvailable, setPiperAvailable] = useState(false);
+  const [piperVoices, setPiperVoices] = useState<PiperVoiceOption[]>(() => loadCachedPiperVoices());
+  const piperVoicesRef = useRef<PiperVoiceOption[]>(piperVoices);
+  piperVoicesRef.current = piperVoices;
+  const [unavailablePiperModels, setUnavailablePiperModels] = useState<
+    Array<{ id: string; reason: string; missing_files: string[] }>
+  >([]);
+  const [retryingProvider, setRetryingProvider] = useState(false);
   const [aiAvailable, setAiAvailable] = useState(false);
   const [aiVoices, setAiVoices] = useState<AIVoiceOption[]>(FALLBACK_AI_VOICES);
 
@@ -180,6 +303,28 @@ export default function App() {
   const [speechError, setSpeechError] = useState<string | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState(false);
   const [checkpoint, setCheckpoint] = useState<ReadingCheckpoint | null>(null);
+  const [audioCacheStats, setAudioCacheStats] = useState<{ count: number; totalBytes: number }>({
+    count: 0,
+    totalBytes: 0,
+  });
+  const [clearingAudioCache, setClearingAudioCache] = useState(false);
+  const [defaultPiperVoice, setDefaultPiperVoice] = useState('en_US-lessac-medium');
+  const [piperVoiceCatalog, setPiperVoiceCatalog] = useState<PiperVoiceCatalogItem[]>([]);
+  const [loadingVoiceCatalog, setLoadingVoiceCatalog] = useState(false);
+  const [installingVoiceId, setInstallingVoiceId] = useState<string | null>(null);
+  const [validatingVoiceId, setValidatingVoiceId] = useState<string | null>(null);
+  const [removingVoiceId, setRemovingVoiceId] = useState<string | null>(null);
+  const [voiceValidationResult, setVoiceValidationResult] =
+    useState<PiperVoiceValidationResult | null>(null);
+  const [voiceManagementNotice, setVoiceManagementNotice] = useState<string | null>(null);
+  const [voiceTrainingOpen, setVoiceTrainingOpen] = useState(false);
+  const [openInspectorNonce, setOpenInspectorNonce] = useState(0);
+  const [sleepTimerMode, setSleepTimerMode] = useState<'off' | 'end_of_page' | number>('off');
+  const [sleepTimerRemainingSec, setSleepTimerRemainingSec] = useState<number | null>(null);
+  const sleepTimerModeRef = useRef<'off' | 'end_of_page' | number>('off');
+  sleepTimerModeRef.current = sleepTimerMode;
+  const sleepTimerDeadlineRef = useRef<number | null>(null);
+  const lastNonZeroVolumeRef = useRef<number>(1);
 
   // External RAF-batched store for high-frequency word highlights (zero root App re-renders)
   const wordHighlightStoreRef = useRef<WordHighlightStore | null>(null);
@@ -191,14 +336,36 @@ export default function App() {
   const pauseTimerRef = useRef<number | null>(null);
   const pausedResumeIndexRef = useRef<number | null>(null);
   const pausedCharOffsetRef = useRef<number | null>(null);
+  const pausedTimeMsRef = useRef<number | null>(null);
   const lastSpokenCharOffsetRef = useRef<number>(0);
+  const lastAudioTimeMsRef = useRef<number>(0);
+  const lastDisplayedTimeMsRef = useRef<number>(0);
   const modeEndIndexRef = useRef<number>(-1);
   const activeQueueIndexRef = useRef<number>(0);
   const playbackStatusRef = useRef<PlaybackStatus>('idle');
+  const currentPageRef = useRef<number>(1);
+  currentPageRef.current = currentPage;
+  const lastPlaybackPageRef = useRef<number | null>(null);
   const prefsRef = useRef<UserPreferences>(prefs);
   const readingModeRef = useRef<ReadingMode>(readingMode);
   const checkpointRef = useRef<ReadingCheckpoint | null>(null);
   const activeDocMetaRef = useRef<StoredDocumentMeta | null>(null);
+
+  const audioSyncSessionRef = useRef<AudioSyncSession | null>(null);
+  if (!audioSyncSessionRef.current) {
+    audioSyncSessionRef.current = new AudioSyncSession({
+      voiceId: prefs.selectedPiperVoice,
+      speed: prefs.speed,
+    });
+  }
+  const pendingSyncRestoreRef = useRef<{
+    sentenceId: string | null;
+    audioTimeMs: number;
+    voiceId: string | null;
+    speed: number | null;
+  } | null>(null);
+  const [activeSegmentCurrentTimeMs, setActiveSegmentCurrentTimeMs] = useState(0);
+  const [syncManifestRevision, setSyncManifestRevision] = useState(0);
 
   useEffect(() => {
     prefsRef.current = prefs;
@@ -264,9 +431,59 @@ export default function App() {
     };
   }, []);
 
-  // Query backend AI voice / OCR / assistant status only when online
+  const refreshPiperStatus = useCallback(async (): Promise<boolean> => {
+    const piperEngine = piperEngineRef.current;
+    if (!piperEngine) return false;
+    try {
+      const health = await piperEngine.checkHealth();
+      setPiperAvailable(health.available);
+      setUnavailablePiperModels(health.unavailableModels ?? []);
+      if (health.available) {
+        const { defaultVoice, voices, unavailable } = await piperEngine.fetchVoices();
+        setDefaultPiperVoice(defaultVoice);
+        setPiperVoices(voices);
+        if (unavailable && unavailable.length > 0) {
+          setUnavailablePiperModels(unavailable);
+        }
+        setPrefs((prev) => {
+          const validSelected = voices.some((v) => v.id === prev.selectedPiperVoice)
+            ? prev.selectedPiperVoice
+            : voices.some((v) => v.id === defaultVoice)
+              ? defaultVoice
+              : voices[0]?.id ?? prev.selectedPiperVoice;
+          if (validSelected === prev.selectedPiperVoice) {
+            return prev;
+          }
+          const next = {
+            ...prev,
+            selectedPiperVoice: validSelected,
+          };
+          prefsRef.current = next;
+          return next;
+        });
+      } else if (health.unavailableModels && health.unavailableModels.length > 0 && prefsRef.current.ttsProvider === 'piper') {
+        const summary = health.unavailableModels
+          .map((m) => `${m.id} (${m.reason}: missing ${m.missing_files.join(', ')})`)
+          .join('; ');
+        setSpeechError(
+          `Local Piper voice model unavailable: ${summary}. Install the .onnx and .onnx.json files locally (cloud TTS will not be used automatically).`
+        );
+      }
+      return health.available;
+    } catch {
+      setPiperAvailable(false);
+      return false;
+    }
+  }, []);
+
+  // Probe local Piper TTS engine on mount and whenever network status changes (works 100% offline)
   useEffect(() => {
-    if (!isOnline) {
+    void refreshPiperStatus();
+  }, [isOnline, refreshPiperStatus]);
+
+  // Query external cloud TTS status ONLY when explicitly opted in by user and online
+  useEffect(() => {
+    if (!isOnline || !prefs.allowExternalTtsProviders) {
       setAiAvailable(false);
       return;
     }
@@ -286,16 +503,7 @@ export default function App() {
           if (Array.isArray(data.voices) && data.voices.length > 0) {
             setAiVoices(data.voices);
           }
-          // Automatically prefer lifelike Gemini Neural Voice when configured and online,
-          // unless the user explicitly opted into Browser Speech.
-          if (isAvail && !prefsRef.current.userChosenProvider && prefsRef.current.ttsProvider !== 'gemini') {
-            setPrefs((prev) => {
-              if (prev.userChosenProvider) return prev;
-              const next: UserPreferences = { ...prev, ttsProvider: 'gemini' };
-              prefsRef.current = next;
-              return next;
-            });
-          }
+          // Never auto-switch away from Piper Local primary provider.
         }
       )
       .catch(() => {
@@ -304,10 +512,21 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [isOnline]);
+  }, [isOnline, prefs.allowExternalTtsProviders]);
 
-  // Build flat reading queue whenever pages or chapters change
-  const readingQueue = useMemo(() => buildReadingQueue(pageModels, chapters), [pageModels, chapters]);
+  // Build flat reading queue + non-destructive decision log whenever pages, chapters, or content filters change
+  const { queue: readingQueue, decisions: preprocessingDecisions } = useMemo(
+    () => buildIntelligentReadingQueue(pageModels, chapters, prefs.spokenContent),
+    [pageModels, chapters, prefs.spokenContent]
+  );
+  const skippedDecisionCount = useMemo(
+    () => preprocessingDecisions.filter((d) => d.action === 'skipped').length,
+    [preprocessingDecisions]
+  );
+  const transformedDecisionCount = useMemo(
+    () => preprocessingDecisions.filter((d) => d.action === 'transformed').length,
+    [preprocessingDecisions]
+  );
   const readingQueueRef = useRef(readingQueue);
   useEffect(() => {
     readingQueueRef.current = readingQueue;
@@ -328,6 +547,27 @@ export default function App() {
   useEffect(() => {
     sentenceByIdRef.current = sentenceById;
   }, [sentenceById]);
+
+  useEffect(() => {
+    const session = audioSyncSessionRef.current;
+    if (!session) return;
+    session.buildManifest(readingQueue, sentenceById, {
+      voiceId: prefsRef.current.selectedPiperVoice,
+      speed: prefsRef.current.speed,
+    });
+    const pendingRestore = pendingSyncRestoreRef.current;
+    if (pendingRestore) {
+      pendingSyncRestoreRef.current = null;
+      const restored = session.restoreCheckpointSnapshot(pendingRestore);
+      if (restored && restored.currentTimeMs > 0) {
+        pausedResumeIndexRef.current = restored.queueIndex;
+        pausedTimeMsRef.current = restored.currentTimeMs;
+        lastAudioTimeMsRef.current = restored.currentTimeMs;
+        setActiveSegmentCurrentTimeMs(restored.currentTimeMs);
+      }
+    }
+    setSyncManifestRevision((r) => r + 1);
+  }, [readingQueue, sentenceById]);
 
   const activeQueueItem = readingQueue[activeQueueIndex] ?? null;
   const activeSentenceId =
@@ -359,6 +599,7 @@ export default function App() {
       const progressPercent = qLen > 0 ? computeReadingProgress(qLen, qIndex) : 0;
       const effectiveCheckpoint =
         checkpointOverride === undefined ? checkpointRef.current : checkpointOverride;
+      const syncSnap = audioSyncSessionRef.current?.exportCheckpointSnapshot(qIndex);
       const record: ReadingPositionState = {
         docId,
         currentPage: page,
@@ -368,6 +609,12 @@ export default function App() {
         updatedAt: Date.now(),
         checkpointSentenceId: effectiveCheckpoint?.sentenceId ?? null,
         checkpointStoppedAt: effectiveCheckpoint?.stoppedAt ?? null,
+        checkpointAudioTimeMs:
+          effectiveCheckpoint?.audioTimeMs ?? syncSnap?.audioTimeMs ?? null,
+        checkpointVoiceId:
+          syncSnap?.voiceId ?? prefsRef.current.selectedPiperVoice ?? null,
+        checkpointSpeed: syncSnap?.speed ?? prefsRef.current.speed,
+        checkpointRevision: syncSnap?.revision ?? null,
       };
       setPositionsByDoc((prev) => ({ ...prev, [docId]: record }));
       void saveReadingPosition(record).catch(() => {
@@ -377,15 +624,22 @@ export default function App() {
     []
   );
 
-  // Lock a visible & persistent TTS checkpoint at the exact sentence where narration stopped
+  // Lock a visible & persistent TTS checkpoint at the exact sentence & audio time where narration stopped
   const lockCheckpointAtIndex = useCallback(
-    (index: number) => {
+    (index: number, audioTimeMsOverride?: number) => {
       const queue = readingQueueRef.current;
       if (queue.length === 0) return;
       const clamped = Math.max(0, Math.min(index, queue.length - 1));
       const entry = queue[clamped];
       if (!entry) return;
-      const cp = createCheckpointFromEntry(entry, Date.now());
+      const liveTimeMs =
+        typeof audioTimeMsOverride === 'number' && Number.isFinite(audioTimeMsOverride)
+          ? Math.max(0, audioTimeMsOverride)
+          : lastAudioTimeMsRef.current;
+      const cp = {
+        ...createCheckpointFromEntry(entry, Date.now()),
+        audioTimeMs: liveTimeMs > 0 ? liveTimeMs : undefined,
+      };
       checkpointRef.current = cp;
       setCheckpoint(cp);
       const docMeta = activeDocMetaRef.current;
@@ -415,18 +669,125 @@ export default function App() {
   const stopPlayback = useCallback(() => {
     playRunIdRef.current++;
     wordHighlightStoreRef.current?.clearImmediate();
+    audioSyncSessionRef.current?.stopAll();
     pausedResumeIndexRef.current = null;
     pausedCharOffsetRef.current = null;
+    pausedTimeMsRef.current = null;
     lastSpokenCharOffsetRef.current = 0;
+    lastAudioTimeMsRef.current = 0;
+    lastDisplayedTimeMsRef.current = 0;
+    lastPlaybackPageRef.current = null;
+    setActiveSegmentCurrentTimeMs(0);
     if (pauseTimerRef.current !== null) {
       window.clearTimeout(pauseTimerRef.current);
       pauseTimerRef.current = null;
     }
     browserEngineRef.current?.stop();
+    piperEngineRef.current?.stop();
     aiEngineRef.current?.stop();
     setPlaybackStatus('idle');
     setWordModeFlag(false);
   }, [setWordModeFlag]);
+
+  const resolveVoiceIdForProvider = useCallback(
+    (activePrefs: UserPreferences, providerId: TTSProviderId): string => {
+      if (providerId === 'piper') return activePrefs.selectedPiperVoice;
+      if (providerId === 'gemini') return activePrefs.selectedAiVoice;
+      return activePrefs.selectedBrowserVoiceURI;
+    },
+    []
+  );
+
+  const resolveActiveEngine = useCallback(
+    (
+      activePrefs: UserPreferences
+    ):
+      | { ok: true; providerId: TTSProviderId; engine: TTSProvider; voiceId: string; isAudioStream: boolean }
+      | { ok: false; providerId: TTSProviderId; error: string } => {
+      const manager = providerManagerRef.current!;
+      const res = manager.resolve(activePrefs.ttsProvider, {
+        piperAvailable,
+        externalAvailable: aiAvailable,
+        isOnline: isOnlineRef.current,
+        allowExternalProviders: activePrefs.allowExternalTtsProviders,
+      });
+      if (!res.ok) {
+        return { ok: false, providerId: res.providerId, error: res.error };
+      }
+      return {
+        ok: true,
+        providerId: res.providerId,
+        engine: res.provider,
+        voiceId: resolveVoiceIdForProvider(activePrefs, res.providerId),
+        isAudioStream: res.isAudioStream,
+      };
+    },
+    [aiAvailable, piperAvailable, resolveVoiceIdForProvider]
+  );
+
+  const handleRetryProvider = useCallback(async () => {
+    setRetryingProvider(true);
+    try {
+      if (prefsRef.current.ttsProvider === 'piper') {
+        const ok = await refreshPiperStatus();
+        if (ok) {
+          setSpeechError(null);
+        } else if (unavailablePiperModels.length > 0) {
+          const summary = unavailablePiperModels
+            .map((m) => `${m.id} (${m.reason}: ${m.missing_files.join(', ')})`)
+            .join('; ');
+          setSpeechError(
+            `Local Piper voice model is incomplete or missing: ${summary}. Add the local model files and click Retry.`
+          );
+        } else {
+          setSpeechError(
+            'Local Piper TTS engine is still unavailable (http://127.0.0.1:8000). Ensure your Piper server is running and click Retry.'
+          );
+        }
+      } else {
+        setSpeechError(null);
+      }
+    } finally {
+      setRetryingProvider(false);
+    }
+  }, [refreshPiperStatus, unavailablePiperModels]);
+
+  const handleToggleExternalProviders = useCallback(
+    (enabled: boolean) => {
+      setPrefs((prev) => {
+        const nextProvider: TTSProviderId =
+          !enabled && prev.ttsProvider === 'gemini' ? 'piper' : prev.ttsProvider;
+        const next: UserPreferences = {
+          ...prev,
+          allowExternalTtsProviders: enabled,
+          ttsProvider: nextProvider,
+        };
+        prefsRef.current = next;
+        return next;
+      });
+      if (!enabled && prefsRef.current.ttsProvider === 'gemini') {
+        stopPlayback();
+      }
+    },
+    [stopPlayback]
+  );
+
+  const handleUpdateSpokenContent = useCallback(
+    (patch: Partial<SpokenContentPreferences>) => {
+      setPrefs((prev) => {
+        const next: UserPreferences = {
+          ...prev,
+          spokenContent: {
+            ...prev.spokenContent,
+            ...patch,
+          },
+        };
+        prefsRef.current = next;
+        return next;
+      });
+    },
+    []
+  );
 
   // User-triggered Stop button: stops narration and pins a stop checkpoint on the exact sentence
   const handleStopNarration = useCallback(() => {
@@ -438,7 +799,12 @@ export default function App() {
 
   // Core speak-from-queue-index runner (handles multi-page continuation & clean cancellation)
   const speakFromQueueIndex = useCallback(
-    (index: number, modeOverride?: ReadingMode, startCharOffsetOverride?: number) => {
+    (
+      index: number,
+      modeOverride?: ReadingMode,
+      startCharOffsetOverride?: number,
+      startTimeMsOverride?: number
+    ) => {
       const queue = readingQueueRef.current;
       if (queue.length === 0) {
         setSpeechError('No extractable text is available to read in this document.');
@@ -457,11 +823,13 @@ export default function App() {
       wordHighlightStoreRef.current?.clearImmediate();
       pausedResumeIndexRef.current = null;
       pausedCharOffsetRef.current = null;
+      pausedTimeMsRef.current = null;
       if (pauseTimerRef.current !== null) {
         window.clearTimeout(pauseTimerRef.current);
         pauseTimerRef.current = null;
       }
       browserEngineRef.current?.stop();
+      piperEngineRef.current?.stop();
       aiEngineRef.current?.stop();
 
       const endBoundary = getModeEndIndex(queue, clampedIndex, effectiveMode, chapters);
@@ -469,7 +837,11 @@ export default function App() {
 
       setSpeechError(null);
 
-      const speakStep = (stepIndex: number, stepStartCharOffset?: number) => {
+      const speakStep = (
+        stepIndex: number,
+        stepStartCharOffset?: number,
+        stepStartTimeMs?: number
+      ) => {
         if (runId !== playRunIdRef.current) return;
         const currentQueue = readingQueueRef.current;
         if (stepIndex < 0 || stepIndex >= currentQueue.length || stepIndex > modeEndIndexRef.current) {
@@ -482,13 +854,41 @@ export default function App() {
         const item = currentQueue[stepIndex];
         wordHighlightStoreRef.current?.clearImmediate();
         lastSpokenCharOffsetRef.current = stepStartCharOffset ?? 0;
+        const initialTimeMs =
+          typeof stepStartTimeMs === 'number' && Number.isFinite(stepStartTimeMs) && stepStartTimeMs > 0
+            ? stepStartTimeMs
+            : 0;
+        lastAudioTimeMsRef.current = initialTimeMs;
+        lastDisplayedTimeMsRef.current = initialTimeMs;
+        setActiveSegmentCurrentTimeMs(initialTimeMs);
+
+        const sessionRun = audioSyncSessionRef.current?.beginRun(stepIndex, initialTimeMs);
+        const sessionRunId = sessionRun?.runId ?? 0;
+        const segmentRevision = sessionRun?.segment.revision;
+
         setActiveQueueIndex(stepIndex);
         activeQueueIndexRef.current = stepIndex;
         setWordModeFlag(false);
-        setCurrentPage(item.pageNumber);
+        const switchedPage =
+          lastPlaybackPageRef.current !== null && lastPlaybackPageRef.current !== item.pageNumber;
+        const offActivePage = currentPageRef.current !== item.pageNumber;
+        lastPlaybackPageRef.current = item.pageNumber;
+        if (prefsRef.current.autoPageNavigation) {
+          setCurrentPage(item.pageNumber);
+          if (switchedPage || offActivePage) {
+            setJumpToSentenceRequest({
+              sentenceId: item.sentenceId,
+              pageNumber: item.pageNumber,
+              nonce: Date.now(),
+            });
+          }
+        }
 
-        // Keep checkpoint synchronized to the current spoken sentence so stopping or refreshing lands right here
-        const liveCheckpoint = createCheckpointFromEntry(item, Date.now());
+        // Keep checkpoint synchronized to the current spoken sentence & audio position
+        const liveCheckpoint: ReadingCheckpoint = {
+          ...createCheckpointFromEntry(item, Date.now()),
+          ...(initialTimeMs > 0 ? { audioTimeMs: initialTimeMs } : {}),
+        };
         checkpointRef.current = liveCheckpoint;
         setCheckpoint(liveCheckpoint);
 
@@ -505,18 +905,66 @@ export default function App() {
         }
 
         const activePrefs = prefsRef.current;
-        const canUseCloudAi = aiAvailable && isOnlineRef.current;
-        const useAi = activePrefs.ttsProvider === 'gemini' && canUseCloudAi;
-        const engine = useAi ? aiEngineRef.current! : browserEngineRef.current!;
-
-        setPlaybackStatus(useAi ? 'loading' : 'playing');
-
-        const prefetchNextTexts: string[] = [];
-        if (stepIndex + 1 <= modeEndIndexRef.current && currentQueue[stepIndex + 1]) {
-          prefetchNextTexts.push(currentQueue[stepIndex + 1].text);
+        const resolved = resolveActiveEngine(activePrefs);
+        if (!resolved.ok) {
+          wordHighlightStoreRef.current?.clearImmediate();
+          setSpeechError(resolved.error);
+          setPlaybackStatus('idle');
+          setWordModeFlag(false);
+          return;
         }
-        if (stepIndex + 2 <= modeEndIndexRef.current && currentQueue[stepIndex + 2]) {
-          prefetchNextTexts.push(currentQueue[stepIndex + 2].text);
+        const { engine, voiceId: baseVoiceId, providerId, isAudioStream } = resolved;
+
+        let effectiveVoiceId = baseVoiceId;
+        if (providerId === 'piper') {
+          const langResolution = resolveLocalVoiceSelection({
+            text: item.text,
+            installedVoices: piperVoicesRef.current,
+            preferredVoiceId: baseVoiceId,
+            defaultVoiceId: defaultPiperVoice,
+            mode: activePrefs.voiceSelectionMode,
+            catalog: piperVoiceCatalog,
+          });
+          if (langResolution.voiceId === null) {
+            wordHighlightStoreRef.current?.clearImmediate();
+            lockCheckpointAtIndex(stepIndex, lastAudioTimeMsRef.current);
+            setSpeechError(langResolution.error);
+            setPlaybackStatus('idle');
+            setWordModeFlag(false);
+            return;
+          }
+          effectiveVoiceId = langResolution.voiceId;
+        }
+
+        setPlaybackStatus(isAudioStream ? 'loading' : 'playing');
+
+        const spokenPrepOverrides = {
+          mathExpressions: activePrefs.spokenContent?.mathExpressions ?? true,
+          abbreviations: activePrefs.spokenContent?.abbreviations ?? true,
+        };
+        const prefetchNextTexts: string[] = [];
+        const prefetchNextItems: Array<{
+          text: string;
+          sentenceId: string;
+          sequenceIndex: number;
+          preprocessContext?: ReadingQueueEntry['preprocessContext'];
+          preprocessing?: { mathExpressions: boolean; abbreviations: boolean };
+        }> = [];
+        const lookaheadLimit = Math.min(modeEndIndexRef.current, stepIndex + 3);
+        for (let lookIdx = stepIndex + 1; lookIdx <= lookaheadLimit; lookIdx++) {
+          const candidate = currentQueue[lookIdx];
+          if (!candidate) continue;
+          prefetchNextTexts.push(candidate.text);
+          const candidateCtx =
+            candidate.preprocessContext ??
+            (candidate.isHeading ? { isHeading: true } : undefined);
+          prefetchNextItems.push({
+            text: candidate.text,
+            sentenceId: candidate.sentenceId,
+            sequenceIndex: lookIdx,
+            ...(candidateCtx ? { preprocessContext: candidateCtx } : {}),
+            preprocessing: spokenPrepOverrides,
+          });
         }
 
         const prevItem = stepIndex > 0 ? currentQueue[stepIndex - 1] : null;
@@ -525,6 +973,8 @@ export default function App() {
         const isParagraphStart =
           stepIndex === clampedIndex || !prevItem || prevItem.paragraphId !== item.paragraphId;
         const isParagraphEnd = !nextItem || nextItem.paragraphId !== item.paragraphId;
+        const itemCtx =
+          item.preprocessContext ?? (item.isHeading ? { isHeading: true } : undefined);
 
         void engine.speak(
           {
@@ -532,23 +982,70 @@ export default function App() {
             rate: activePrefs.speed,
             volume: activePrefs.volume,
             pitch: activePrefs.pitch,
-            voiceId: useAi ? activePrefs.selectedAiVoice : activePrefs.selectedBrowserVoiceURI,
+            voiceId: effectiveVoiceId,
+            ...(activeDocMeta?.id ? { documentId: activeDocMeta.id } : {}),
             styleId: activePrefs.narrationStyle,
             stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
             prefetchNextTexts,
+            prefetchNextItems,
             isParagraphStart,
             isParagraphEnd,
+            segmentId: item.sentenceId,
+            revision: segmentRevision,
+            ...(itemCtx ? { preprocessContext: itemCtx } : {}),
+            preprocessing: spokenPrepOverrides,
             ...(typeof stepStartCharOffset === 'number' && stepStartCharOffset > 0
               ? { startCharOffset: stepStartCharOffset }
               : {}),
+            ...(initialTimeMs > 0 ? { startTimeMs: initialTimeMs } : {}),
           },
           {
-            onStart: () => {
+            onStart: (durationMs) => {
               if (runId !== playRunIdRef.current) return;
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.markPlaying(stepIndex, sessionRunId, durationMs)
+              ) {
+                return;
+              }
+              setSyncManifestRevision((r) => r + 1);
               setPlaybackStatus('playing');
+              if (prefsRef.current.ttsProvider === 'piper') {
+                const durSec = durationMs && durationMs > 0 ? durationMs / 1000 : item.estimatedSecondsAt1x;
+                setGenerationHistory(
+                  appendGenerationHistory({
+                    id: `${Date.now()}-${item.sentenceId}`,
+                    createdAt: Date.now(),
+                    source: 'reader',
+                    documentTitle: activeDocMeta?.title,
+                    pageNumber: item.pageNumber,
+                    inputText: item.text,
+                    spokenText: item.text,
+                    voiceId: effectiveVoiceId || prefsRef.current.selectedPiperVoice || 'en_US-lessac-medium',
+                    provider: 'piper',
+                    speed: prefsRef.current.speed,
+                    durationSec: Number(durSec.toFixed(2)),
+                    synthMs: 0,
+                    rtf: 0,
+                    cached: false,
+                    alignmentMode: 'piper-phoneme-duration',
+                    status: 'completed',
+                  })
+                );
+              }
             },
             onBoundaryModeChange: (mode) => {
               if (runId !== playRunIdRef.current) return;
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.isEventAuthoritative(
+                  stepIndex,
+                  sessionRunId,
+                  segmentRevision
+                )
+              ) {
+                return;
+              }
               if (mode === 'sentence') {
                 wordHighlightStoreRef.current?.clearImmediate();
                 setWordModeFlag(false);
@@ -556,8 +1053,57 @@ export default function App() {
                 setWordModeFlag(true);
               }
             },
+            onAlignmentReady: (words, mode) => {
+              if (runId !== playRunIdRef.current) return;
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.isEventAuthoritative(
+                  stepIndex,
+                  sessionRunId,
+                  segmentRevision
+                )
+              ) {
+                return;
+              }
+              const seg = audioSyncSessionRef.current?.getSegment(stepIndex);
+              if (seg) {
+                seg.alignment =
+                  mode === 'word' && words.length > 0
+                    ? { kind: 'verified-word-timestamps', words }
+                    : { kind: 'sentence-only' };
+              }
+            },
+            onTimeUpdate: (currentTimeMs, durationMs) => {
+              if (runId !== playRunIdRef.current) return;
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.updateTime(
+                  stepIndex,
+                  sessionRunId,
+                  currentTimeMs,
+                  durationMs
+                )
+              ) {
+                return;
+              }
+              lastAudioTimeMsRef.current = currentTimeMs;
+              if (Math.abs(currentTimeMs - lastDisplayedTimeMsRef.current) >= 200) {
+                lastDisplayedTimeMsRef.current = currentTimeMs;
+                setActiveSegmentCurrentTimeMs(currentTimeMs);
+              }
+            },
             onWordBoundary: (charIndex, charLength) => {
               if (runId !== playRunIdRef.current) return;
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.isEventAuthoritative(
+                  stepIndex,
+                  sessionRunId,
+                  segmentRevision
+                )
+              ) {
+                return;
+              }
               const sentenceObj = sentenceByIdRef.current.get(item.sentenceId);
               if (!sentenceObj) return;
               lastSpokenCharOffsetRef.current = charIndex;
@@ -569,11 +1115,20 @@ export default function App() {
                 );
                 if (matchedWord) {
                   lastSpokenCharOffsetRef.current = matchedWord.startChar;
-                  const located = locateSentenceRange(
-                    sentenceObj,
-                    matchedWord.startChar,
-                    matchedWord.endChar
-                  );
+                  const rangeLen =
+                    typeof charLength === 'number' && charLength > 0 ? charLength : 0;
+                  const rangeEnd = charIndex + rangeLen;
+                  const isSubWordSplit =
+                    rangeLen > 0 &&
+                    /[—–/]/.test(matchedWord.text) &&
+                    (charIndex > matchedWord.startChar || rangeEnd < matchedWord.endChar);
+                  const hlStart = isSubWordSplit
+                    ? Math.max(matchedWord.startChar, charIndex)
+                    : matchedWord.startChar;
+                  const hlEnd = isSubWordSplit
+                    ? Math.min(matchedWord.endChar, rangeEnd)
+                    : matchedWord.endChar;
+                  const located = locateSentenceRange(sentenceObj, hlStart, hlEnd);
                   const rects =
                     located.rects.length > 0
                       ? located.rects
@@ -590,7 +1145,7 @@ export default function App() {
                     pageNumber: item.pageNumber,
                     rects,
                     sourceSpans,
-                    range: { startChar: matchedWord.startChar, endChar: matchedWord.endChar },
+                    range: { startChar: hlStart, endChar: hlEnd },
                   });
                 }
                 return;
@@ -636,13 +1191,87 @@ export default function App() {
                 });
               }
             },
-            onEnd: () => {
+            onSkipped: (reason) => {
               if (runId !== playRunIdRef.current) return;
               wordHighlightStoreRef.current?.clearImmediate();
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.markSkipped(stepIndex, sessionRunId, reason)
+              ) {
+                return;
+              }
+              lastAudioTimeMsRef.current = 0;
+              setActiveSegmentCurrentTimeMs(0);
+              setSyncManifestRevision((r) => r + 1);
               const nextEntry = currentQueue[stepIndex + 1];
               if (!nextEntry || stepIndex + 1 > modeEndIndexRef.current) {
-                lockCheckpointAtIndex(stepIndex);
+                if (sleepTimerModeRef.current === 'end_of_page') {
+                  sleepTimerDeadlineRef.current = null;
+                  setSleepTimerMode('off');
+                  setSleepTimerRemainingSec(null);
+                }
+                lockCheckpointAtIndex(stepIndex, 0);
                 setPlaybackStatus('idle');
+                setWordModeFlag(false);
+                return;
+              }
+              if (
+                sleepTimerModeRef.current === 'end_of_page' &&
+                nextEntry.pageNumber !== item.pageNumber
+              ) {
+                sleepTimerDeadlineRef.current = null;
+                setSleepTimerMode('off');
+                setSleepTimerRemainingSec(null);
+                pausedResumeIndexRef.current = stepIndex + 1;
+                pausedCharOffsetRef.current = 0;
+                pausedTimeMsRef.current = 0;
+                lockCheckpointAtIndex(stepIndex + 1, 0);
+                setActiveQueueIndex(stepIndex + 1);
+                activeQueueIndexRef.current = stepIndex + 1;
+                setPlaybackStatus('paused');
+                setWordModeFlag(false);
+                return;
+              }
+              speakStep(stepIndex + 1);
+            },
+            onEnd: (durationMs) => {
+              if (runId !== playRunIdRef.current) return;
+              wordHighlightStoreRef.current?.clearImmediate();
+              if (
+                audioSyncSessionRef.current &&
+                !audioSyncSessionRef.current.markCompleted(stepIndex, sessionRunId, durationMs)
+              ) {
+                return;
+              }
+              lastAudioTimeMsRef.current = 0;
+              setActiveSegmentCurrentTimeMs(0);
+              setSyncManifestRevision((r) => r + 1);
+              const nextEntry = currentQueue[stepIndex + 1];
+              if (!nextEntry || stepIndex + 1 > modeEndIndexRef.current) {
+                if (sleepTimerModeRef.current === 'end_of_page') {
+                  sleepTimerDeadlineRef.current = null;
+                  setSleepTimerMode('off');
+                  setSleepTimerRemainingSec(null);
+                }
+                lockCheckpointAtIndex(stepIndex, 0);
+                setPlaybackStatus('idle');
+                setWordModeFlag(false);
+                return;
+              }
+              if (
+                sleepTimerModeRef.current === 'end_of_page' &&
+                nextEntry.pageNumber !== item.pageNumber
+              ) {
+                sleepTimerDeadlineRef.current = null;
+                setSleepTimerMode('off');
+                setSleepTimerRemainingSec(null);
+                pausedResumeIndexRef.current = stepIndex + 1;
+                pausedCharOffsetRef.current = 0;
+                pausedTimeMsRef.current = 0;
+                lockCheckpointAtIndex(stepIndex + 1, 0);
+                setActiveQueueIndex(stepIndex + 1);
+                activeQueueIndexRef.current = stepIndex + 1;
+                setPlaybackStatus('paused');
                 setWordModeFlag(false);
                 return;
               }
@@ -660,6 +1289,7 @@ export default function App() {
               if (playbackStatusRef.current === 'paused') {
                 pausedResumeIndexRef.current = stepIndex + 1;
                 pausedCharOffsetRef.current = 0;
+                pausedTimeMsRef.current = 0;
                 return;
               }
               pauseTimerRef.current = window.setTimeout(() => {
@@ -668,6 +1298,7 @@ export default function App() {
                 if (playbackStatusRef.current === 'paused') {
                   pausedResumeIndexRef.current = stepIndex + 1;
                   pausedCharOffsetRef.current = 0;
+                  pausedTimeMsRef.current = 0;
                   return;
                 }
                 speakStep(stepIndex + 1);
@@ -676,7 +1307,7 @@ export default function App() {
             onError: (message) => {
               if (runId !== playRunIdRef.current) return;
               wordHighlightStoreRef.current?.clearImmediate();
-              lockCheckpointAtIndex(stepIndex);
+              lockCheckpointAtIndex(stepIndex, lastAudioTimeMsRef.current);
               setSpeechError(message);
               setPlaybackStatus('idle');
               setWordModeFlag(false);
@@ -685,14 +1316,14 @@ export default function App() {
         );
       };
 
-      speakStep(clampedIndex, startCharOffsetOverride);
+      speakStep(clampedIndex, startCharOffsetOverride, startTimeMsOverride);
     },
     [
       activeDocMeta,
-      aiAvailable,
       chapters,
       lockCheckpointAtIndex,
       persistPosition,
+      resolveActiveEngine,
       setWordModeFlag,
     ]
   );
@@ -801,15 +1432,31 @@ export default function App() {
           const cpSentenceId =
             savedPos.checkpointSentenceId ??
             (savedPos.progressPercent > 0 ? savedPos.currentSentenceId : null);
+          const cpAudioTimeMs =
+            typeof savedPos.checkpointAudioTimeMs === 'number' &&
+              Number.isFinite(savedPos.checkpointAudioTimeMs) &&
+              savedPos.checkpointAudioTimeMs > 0
+              ? savedPos.checkpointAudioTimeMs
+              : 0;
+
           if (cpSentenceId) {
             const cpIdx = findQueueIndexBySentence(freshQueue, cpSentenceId);
             if (cpIdx >= 0) {
-              const restoredCp = createCheckpointFromEntry(
-                freshQueue[cpIdx],
-                savedPos.checkpointStoppedAt ?? savedPos.updatedAt
-              );
+              const restoredCp: ReadingCheckpoint = {
+                ...createCheckpointFromEntry(
+                  freshQueue[cpIdx],
+                  savedPos.checkpointStoppedAt ?? savedPos.updatedAt
+                ),
+                ...(cpAudioTimeMs > 0 ? { audioTimeMs: cpAudioTimeMs } : {}),
+              };
               checkpointRef.current = restoredCp;
               setCheckpoint(restoredCp);
+              pendingSyncRestoreRef.current = {
+                sentenceId: cpSentenceId,
+                audioTimeMs: cpAudioTimeMs,
+                voiceId: savedPos.checkpointVoiceId ?? null,
+                speed: savedPos.checkpointSpeed ?? null,
+              };
             }
           }
 
@@ -894,12 +1541,10 @@ export default function App() {
   // Cleanup audio, timers, listeners & pending highlight frames on unmount
   useEffect(() => {
     const store = wordHighlightStoreRef.current;
-    const browserEngine = browserEngineRef.current;
-    const aiEngine = aiEngineRef.current;
+    const manager = providerManagerRef.current;
     return () => {
       store?.clearImmediate();
-      browserEngine?.dispose();
-      aiEngine?.stop();
+      manager?.disposeAll();
     };
   }, []);
 
@@ -931,6 +1576,7 @@ export default function App() {
         });
 
         await openDocumentById(docId);
+        setActiveSection('reader');
       } catch (err) {
         setDocLoadError(
           err instanceof Error
@@ -1081,11 +1727,17 @@ export default function App() {
         pauseTimerRef.current = null;
       }
       browserEngineRef.current?.stop();
+      piperEngineRef.current?.stop();
       aiEngineRef.current?.stop();
       setWordModeFlag(false);
       lastSpokenCharOffsetRef.current = 0;
+      lastAudioTimeMsRef.current = 0;
+      lastDisplayedTimeMsRef.current = 0;
+      setActiveSegmentCurrentTimeMs(0);
       pausedCharOffsetRef.current = 0;
+      pausedTimeMsRef.current = 0;
       pausedResumeIndexRef.current = targetIdx;
+      audioSyncSessionRef.current?.positionAt(targetIdx, 0);
       const cp = createCheckpointFromEntry(entry, Date.now());
       checkpointRef.current = cp;
       setCheckpoint(cp);
@@ -1116,11 +1768,17 @@ export default function App() {
       return;
     }
 
-    const canUseCloudAi = aiAvailable && isOnlineRef.current;
-    const useAi = prefsRef.current.ttsProvider === 'gemini' && canUseCloudAi;
-    const engine = useAi ? aiEngineRef.current! : browserEngineRef.current!;
+    const resolved = resolveActiveEngine(prefsRef.current);
+    if (!resolved.ok) {
+      setSpeechError(resolved.error);
+      setPlaybackStatus('idle');
+      return;
+    }
+    const { engine } = resolved;
 
     if (playbackStatusRef.current === 'playing') {
+      const livePos = engine.getPlaybackPosition?.();
+      const pauseTimeMs = livePos ? livePos.currentTimeMs : lastAudioTimeMsRef.current;
       if (pauseTimerRef.current !== null) {
         window.clearTimeout(pauseTimerRef.current);
         pauseTimerRef.current = null;
@@ -1129,18 +1787,32 @@ export default function App() {
           readingQueueRef.current.length - 1
         );
         pausedCharOffsetRef.current = 0;
+        pausedTimeMsRef.current = 0;
       } else {
         pausedCharOffsetRef.current = lastSpokenCharOffsetRef.current;
+        pausedTimeMsRef.current = pauseTimeMs;
       }
+      audioSyncSessionRef.current?.markPaused(activeQueueIndexRef.current, undefined, pauseTimeMs);
       engine.pause();
-      lockCheckpointAtIndex(activeQueueIndexRef.current);
+      lockCheckpointAtIndex(activeQueueIndexRef.current, pauseTimeMs);
       setPlaybackStatus('paused');
       return;
     }
 
     if (playbackStatusRef.current === 'loading') {
-      lockCheckpointAtIndex(activeQueueIndexRef.current);
-      stopPlayback();
+      // Preserve exact paused position & sentence if user pauses while audio is still fetching/loading
+      playRunIdRef.current++;
+      browserEngineRef.current?.stop();
+      piperEngineRef.current?.stop();
+      aiEngineRef.current?.stop();
+      const loadingIdx = activeQueueIndexRef.current;
+      const loadingTimeMs = lastAudioTimeMsRef.current;
+      pausedResumeIndexRef.current = loadingIdx;
+      pausedCharOffsetRef.current = lastSpokenCharOffsetRef.current;
+      pausedTimeMsRef.current = loadingTimeMs;
+      audioSyncSessionRef.current?.markPaused(loadingIdx, undefined, loadingTimeMs);
+      lockCheckpointAtIndex(loadingIdx, loadingTimeMs);
+      setPlaybackStatus('paused');
       return;
     }
 
@@ -1148,12 +1820,24 @@ export default function App() {
       if (pausedResumeIndexRef.current !== null) {
         const resumeIdx = pausedResumeIndexRef.current;
         const resumeChar = pausedCharOffsetRef.current ?? undefined;
+        const resumeTimeMs = pausedTimeMsRef.current ?? undefined;
         pausedResumeIndexRef.current = null;
         pausedCharOffsetRef.current = null;
-        speakFromQueueIndex(resumeIdx, undefined, resumeChar);
+        pausedTimeMsRef.current = null;
+        speakFromQueueIndex(resumeIdx, undefined, resumeChar, resumeTimeMs);
         return;
       }
+      const activeItem = readingQueueRef.current[activeQueueIndexRef.current];
+      if (activeItem && currentPageRef.current !== activeItem.pageNumber) {
+        setCurrentPage(activeItem.pageNumber);
+        setJumpToSentenceRequest({
+          sentenceId: activeItem.sentenceId,
+          pageNumber: activeItem.pageNumber,
+          nonce: Date.now(),
+        });
+      }
       engine.resume();
+      engine.syncNow?.();
       setPlaybackStatus('playing');
       return;
     }
@@ -1163,9 +1847,34 @@ export default function App() {
       activeQueueIndexRef.current > 0
         ? activeQueueIndexRef.current
         : Math.max(0, findQueueIndexByPage(readingQueueRef.current, currentPage));
+    const currentItem = readingQueueRef.current[idx];
+    const matchingCp =
+      checkpointRef.current && currentItem && checkpointRef.current.sentenceId === currentItem.sentenceId
+        ? checkpointRef.current
+        : null;
+    const initialResumeMs = matchingCp?.audioTimeMs ?? pausedTimeMsRef.current ?? undefined;
     setResumePrompt(null);
-    speakFromQueueIndex(idx);
-  }, [aiAvailable, currentPage, lockCheckpointAtIndex, speakFromQueueIndex, stopPlayback]);
+    speakFromQueueIndex(idx, undefined, undefined, initialResumeMs);
+  }, [currentPage, lockCheckpointAtIndex, resolveActiveEngine, speakFromQueueIndex]);
+
+  // Restart narration cleanly from beginning of current reading scope
+  const handleRestartNarration = useCallback(() => {
+    const queue = readingQueueRef.current;
+    if (queue.length === 0) {
+      setSpeechError('No extractable text found in this document. Run OCR on scanned pages first.');
+      return;
+    }
+    setResumePrompt(null);
+    let startIdx = 0;
+    if (readingModeRef.current === 'page') {
+      startIdx = Math.max(0, findQueueIndexByPage(queue, currentPage));
+    } else if (readingModeRef.current === 'chapter' && chapters.length > 0) {
+      const activeChap =
+        [...chapters].reverse().find((c) => c.pageNumber <= currentPage) ?? chapters[0];
+      startIdx = Math.max(0, findQueueIndexByPage(queue, activeChap.pageNumber));
+    }
+    speakFromQueueIndex(startIdx);
+  }, [chapters, currentPage, speakFromQueueIndex]);
 
   // Jump directly to the saved TTS stop checkpoint sentence
   const handleJumpToCheckpoint = useCallback(() => {
@@ -1180,12 +1889,12 @@ export default function App() {
     });
   }, []);
 
-  // Resume narration immediately from the stop checkpoint
+  // Resume narration immediately from the stop checkpoint (preserving intra-sentence audio offset if saved)
   const handleResumeFromCheckpoint = useCallback(() => {
     const cp = checkpointRef.current;
     if (!cp) return;
     setResumePrompt(null);
-    speakFromQueueIndex(cp.queueIndex);
+    speakFromQueueIndex(cp.queueIndex, undefined, undefined, cp.audioTimeMs);
   }, [speakFromQueueIndex]);
 
   // Dismiss / clear the stop checkpoint pin
@@ -1275,6 +1984,172 @@ export default function App() {
     }
   }, [currentPage, pdfDoc, repositionWhilePaused, speakFromQueueIndex]);
 
+  const handlePrevSentence = useCallback(() => {
+    const queue = readingQueueRef.current;
+    if (queue.length === 0) return;
+    const prevIdx = Math.max(0, activeQueueIndexRef.current - 1);
+    setActiveQueueIndex(prevIdx);
+    const targetPage = queue[prevIdx].pageNumber;
+    if (prefsRef.current.autoPageNavigation) {
+      setCurrentPage(targetPage);
+    }
+    if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+      speakFromQueueIndex(prevIdx);
+    } else if (playbackStatusRef.current === 'paused') {
+      repositionWhilePaused(prevIdx);
+    } else {
+      setJumpToSentenceRequest({
+        sentenceId: queue[prevIdx].sentenceId,
+        pageNumber: targetPage,
+        nonce: Date.now(),
+      });
+    }
+  }, [repositionWhilePaused, speakFromQueueIndex]);
+
+  const handleNextSentence = useCallback(() => {
+    const queue = readingQueueRef.current;
+    if (queue.length === 0) return;
+    const nextIdx = Math.min(queue.length - 1, activeQueueIndexRef.current + 1);
+    setActiveQueueIndex(nextIdx);
+    const targetPage = queue[nextIdx].pageNumber;
+    if (prefsRef.current.autoPageNavigation) {
+      setCurrentPage(targetPage);
+    }
+    if (playbackStatusRef.current === 'playing' || playbackStatusRef.current === 'loading') {
+      speakFromQueueIndex(nextIdx);
+    } else if (playbackStatusRef.current === 'paused') {
+      repositionWhilePaused(nextIdx);
+    } else {
+      setJumpToSentenceRequest({
+        sentenceId: queue[nextIdx].sentenceId,
+        pageNumber: targetPage,
+        nonce: Date.now(),
+      });
+    }
+  }, [repositionWhilePaused, speakFromQueueIndex]);
+
+  const handleSkipSeconds = useCallback(
+    (deltaSeconds: number) => {
+      const queue = readingQueueRef.current;
+      if (queue.length === 0) return;
+      const resolved = resolveActiveEngine(prefsRef.current);
+      const isAudioStream = resolved.ok && resolved.isAudioStream;
+      const livePos = resolved.ok ? resolved.engine.getPlaybackPosition?.() : null;
+      const currentMs = livePos ? livePos.currentTimeMs : lastAudioTimeMsRef.current;
+
+      const target = resolveSkipTargetInQueue({
+        queue,
+        activeIndex: activeQueueIndexRef.current,
+        currentTimeMs: currentMs,
+        deltaSeconds,
+        getDurationMs: (i) => audioSyncSessionRef.current?.getSegment(i)?.actualDurationMs ?? null,
+      });
+      if (!target) return;
+
+      const statusNow = playbackStatusRef.current;
+      if (
+        !target.changedSegment &&
+        isAudioStream &&
+        resolved.ok &&
+        resolved.engine.seekAudio &&
+        (statusNow === 'playing' || (statusNow === 'paused' && pausedResumeIndexRef.current === null))
+      ) {
+        resolved.engine.seekAudio(target.timeMs);
+        lastAudioTimeMsRef.current = target.timeMs;
+        lastDisplayedTimeMsRef.current = target.timeMs;
+        setActiveSegmentCurrentTimeMs(target.timeMs);
+        if (statusNow === 'paused') {
+          pausedTimeMsRef.current = target.timeMs;
+          lockCheckpointAtIndex(target.queueIndex, target.timeMs);
+        }
+        return;
+      }
+
+      const targetEntry = queue[target.queueIndex];
+      setActiveQueueIndex(target.queueIndex);
+      if (prefsRef.current.autoPageNavigation && targetEntry) {
+        setCurrentPage(targetEntry.pageNumber);
+      }
+
+      if (statusNow === 'playing' || statusNow === 'loading') {
+        speakFromQueueIndex(target.queueIndex, undefined, undefined, target.timeMs);
+      } else if (statusNow === 'paused') {
+        repositionWhilePaused(target.queueIndex);
+        pausedTimeMsRef.current = target.timeMs;
+        lastAudioTimeMsRef.current = target.timeMs;
+        setActiveSegmentCurrentTimeMs(target.timeMs);
+        audioSyncSessionRef.current?.positionAt(target.queueIndex, target.timeMs);
+        lockCheckpointAtIndex(target.queueIndex, target.timeMs);
+      } else if (targetEntry) {
+        audioSyncSessionRef.current?.positionAt(target.queueIndex, target.timeMs);
+        pausedTimeMsRef.current = target.timeMs;
+        lastAudioTimeMsRef.current = target.timeMs;
+        setActiveSegmentCurrentTimeMs(target.timeMs);
+        setJumpToSentenceRequest({
+          sentenceId: targetEntry.sentenceId,
+          pageNumber: targetEntry.pageNumber,
+          nonce: Date.now(),
+        });
+      }
+    },
+    [lockCheckpointAtIndex, repositionWhilePaused, resolveActiveEngine, speakFromQueueIndex]
+  );
+
+  const handleToggleAutoPageNavigation = useCallback((enabled: boolean) => {
+    setPrefs((prev) => {
+      const next: UserPreferences = { ...prev, autoPageNavigation: enabled };
+      prefsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const pausePlaybackForSleepTimer = useCallback(() => {
+    sleepTimerDeadlineRef.current = null;
+    setSleepTimerMode('off');
+    setSleepTimerRemainingSec(null);
+    if (playbackStatusRef.current === 'playing') {
+      handlePlayPause();
+    } else if (playbackStatusRef.current === 'loading') {
+      handlePlayPause();
+    }
+  }, [handlePlayPause]);
+
+  const handleSelectSleepTimer = useCallback(
+    (mode: 'off' | 'end_of_page' | number) => {
+      if (mode === 'off') {
+        sleepTimerDeadlineRef.current = null;
+        setSleepTimerMode('off');
+        setSleepTimerRemainingSec(null);
+        return;
+      }
+      if (mode === 'end_of_page') {
+        sleepTimerDeadlineRef.current = null;
+        setSleepTimerMode('end_of_page');
+        setSleepTimerRemainingSec(null);
+        return;
+      }
+      const totalSecs = Math.max(60, Math.round(mode * 60));
+      sleepTimerDeadlineRef.current = Date.now() + totalSecs * 1000;
+      setSleepTimerMode(mode);
+      setSleepTimerRemainingSec(totalSecs);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (typeof sleepTimerMode !== 'number') return;
+    const interval = window.setInterval(() => {
+      const deadline = sleepTimerDeadlineRef.current;
+      if (!deadline) return;
+      const remSec = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setSleepTimerRemainingSec(remSec);
+      if (remSec <= 0) {
+        pausePlaybackForSleepTimer();
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [pausePlaybackForSleepTimer, sleepTimerMode]);
+
   const handleSeekIndex = useCallback(
     (idx: number) => {
       const queue = readingQueueRef.current;
@@ -1288,6 +2163,10 @@ export default function App() {
       } else if (playbackStatusRef.current === 'paused') {
         repositionWhilePaused(clamped);
       } else {
+        audioSyncSessionRef.current?.positionAt(clamped, 0);
+        pausedTimeMsRef.current = 0;
+        lastAudioTimeMsRef.current = 0;
+        setActiveSegmentCurrentTimeMs(0);
         setJumpToPageRequest({ page: targetPage, nonce: Date.now() });
       }
     },
@@ -1299,9 +2178,11 @@ export default function App() {
     if (playbackStatusRef.current !== 'paused') return;
     playRunIdRef.current++;
     browserEngineRef.current?.stop();
+    piperEngineRef.current?.stop();
     aiEngineRef.current?.stop();
     pausedResumeIndexRef.current = activeQueueIndexRef.current;
     pausedCharOffsetRef.current = lastSpokenCharOffsetRef.current;
+    pausedTimeMsRef.current = lastAudioTimeMsRef.current;
   }, []);
 
   // Speed change: never starts playback unexpectedly if idle/paused
@@ -1310,11 +2191,15 @@ export default function App() {
       const nextSpeed = clampSpeed(rawSpeed);
       setPrefs((prev) => ({ ...prev, speed: nextSpeed }));
       prefsRef.current = { ...prefsRef.current, speed: nextSpeed };
+      audioSyncSessionRef.current?.updateSpeed(nextSpeed);
 
-      const useAi = prefsRef.current.ttsProvider === 'gemini' && aiAvailable && isOnlineRef.current;
+      const resolved = resolveActiveEngine(prefsRef.current);
+      if (!resolved.ok) return;
+      const { engine, isAudioStream } = resolved;
       if (playbackStatusRef.current === 'playing') {
-        if (useAi) {
-          aiEngineRef.current?.setRate(nextSpeed);
+        if (isAudioStream) {
+          engine.setRate(nextSpeed);
+          engine.syncNow?.();
         } else {
           speakFromQueueIndex(
             activeQueueIndexRef.current,
@@ -1323,14 +2208,14 @@ export default function App() {
           );
         }
       } else if (playbackStatusRef.current === 'paused') {
-        if (useAi) {
-          aiEngineRef.current?.setRate(nextSpeed);
+        if (isAudioStream) {
+          engine.setRate(nextSpeed);
         } else {
           markPausedSettingsDirty();
         }
       }
     },
-    [aiAvailable, markPausedSettingsDirty, speakFromQueueIndex]
+    [markPausedSettingsDirty, resolveActiveEngine, speakFromQueueIndex]
   );
 
   const handleVolumeChange = useCallback((vol: number) => {
@@ -1338,6 +2223,7 @@ export default function App() {
     setPrefs((prev) => ({ ...prev, volume: clamped }));
     prefsRef.current = { ...prefsRef.current, volume: clamped };
     aiEngineRef.current?.setVolume(clamped);
+    piperEngineRef.current?.setVolume(clamped);
     browserEngineRef.current?.setVolume(clamped);
   }, []);
 
@@ -1408,6 +2294,270 @@ export default function App() {
     [markPausedSettingsDirty, speakFromQueueIndex]
   );
 
+  const handleSelectPiperVoice = useCallback(
+    (voiceId: string) => {
+      setPrefs((prev) => ({ ...prev, selectedPiperVoice: voiceId }));
+      prefsRef.current = { ...prefsRef.current, selectedPiperVoice: voiceId };
+      audioSyncSessionRef.current?.regenerateFromIndex(
+        activeQueueIndexRef.current,
+        voiceId,
+        prefsRef.current.speed
+      );
+      lastAudioTimeMsRef.current = 0;
+      lastDisplayedTimeMsRef.current = 0;
+      pausedTimeMsRef.current = null;
+      setActiveSegmentCurrentTimeMs(0);
+      setSyncManifestRevision((r) => r + 1);
+      if (playbackStatusRef.current === 'playing' && prefsRef.current.ttsProvider === 'piper') {
+        speakFromQueueIndex(
+          activeQueueIndexRef.current,
+          undefined,
+          lastSpokenCharOffsetRef.current || undefined
+        );
+      } else if (playbackStatusRef.current === 'paused' && prefsRef.current.ttsProvider === 'piper') {
+        markPausedSettingsDirty();
+        pausedTimeMsRef.current = 0;
+      }
+    },
+    [markPausedSettingsDirty, speakFromQueueIndex]
+  );
+
+  const refreshAudioCacheStats = useCallback(async () => {
+    const engine = piperEngineRef.current;
+    if (!engine) return;
+    try {
+      const stats = await engine.getCacheStats();
+      setAudioCacheStats({
+        count: Math.max(stats.indexedDbEntries, stats.memoryEntries),
+        totalBytes: Math.max(stats.indexedDbBytes, stats.memoryBytes),
+      });
+    } catch {
+      // Ignore non-fatal cache stats failure
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAudioCacheStats();
+  }, [piperAvailable, activeQueueIndex, refreshAudioCacheStats]);
+
+  const handleClearAudioCache = useCallback(async () => {
+    const engine = piperEngineRef.current;
+    if (!engine || clearingAudioCache) return;
+    setClearingAudioCache(true);
+    try {
+      await engine.clearCache({ includeServer: piperAvailable });
+      await refreshAudioCacheStats();
+    } finally {
+      setClearingAudioCache(false);
+    }
+  }, [clearingAudioCache, piperAvailable, refreshAudioCacheStats]);
+
+  const handleRecordHistory = useCallback((entry: GenerationHistoryEntry) => {
+    setGenerationHistory(appendGenerationHistory(entry));
+  }, []);
+
+  const handleDeleteHistoryEntry = useCallback((id: string) => {
+    setGenerationHistory(deleteGenerationHistoryEntry(id));
+  }, []);
+
+  const handleClearHistory = useCallback(() => {
+    clearGenerationHistory();
+    setGenerationHistory([]);
+  }, []);
+
+  const refreshBackendMetrics = useCallback(async () => {
+    const engine = piperEngineRef.current;
+    if (!engine) return;
+    setRefreshingMetrics(true);
+    try {
+      const m = await engine.fetchBackendMetrics();
+      setBackendMetrics(m);
+    } finally {
+      setRefreshingMetrics(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const engine = piperEngineRef.current;
+    if (!engine) return;
+    return engine.subscribeTelemetry(() => {
+      setTelemetryTick((t) => t + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (
+      activeSection === 'performance' ||
+      activeSection === 'audio' ||
+      activeSection === 'voices'
+    ) {
+      void refreshBackendMetrics();
+    }
+  }, [activeSection, refreshBackendMetrics]);
+
+  useEffect(() => {
+    if (activeSection !== 'performance' || !performanceAutoRefresh) return;
+    const id = window.setInterval(() => {
+      void refreshBackendMetrics();
+      void refreshAudioCacheStats();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [activeSection, performanceAutoRefresh, refreshBackendMetrics, refreshAudioCacheStats]);
+
+  const handleClearServerCache = useCallback(
+    async (expiredOnly: boolean) => {
+      const engine = piperEngineRef.current;
+      if (!engine) return;
+      await engine.clearBackendCache(expiredOnly);
+      await refreshBackendMetrics();
+    },
+    [refreshBackendMetrics]
+  );
+
+  const handleSendToTts = useCallback(
+    (clipText: string, voiceId?: string, speedVal?: number, autoPlay = false) => {
+      setTtsPrefillRequest({
+        nonce: Date.now(),
+        text: clipText,
+        voiceId,
+        speed: speedVal,
+        autoPlay,
+      });
+      setActiveSection('tts');
+    },
+    []
+  );
+
+  const handleLoadVoiceCatalog = useCallback(async (remote = false) => {
+    const engine = piperEngineRef.current;
+    if (!engine) return;
+    setLoadingVoiceCatalog(true);
+    setVoiceManagementNotice(null);
+    try {
+      const cat = await engine.fetchVoiceCatalog(remote);
+      setDefaultPiperVoice(cat.defaultVoice);
+      setPiperVoiceCatalog(cat.voices);
+      if (cat.remoteError) {
+        setVoiceManagementNotice(cat.remoteError);
+      }
+    } catch (err) {
+      setVoiceManagementNotice(
+        err instanceof Error ? err.message : 'Unable to load Piper voice catalog.'
+      );
+    } finally {
+      setLoadingVoiceCatalog(false);
+    }
+  }, []);
+
+  const handleInstallPiperVoice = useCallback(
+    async (voiceId: string, forceRedownload = false) => {
+      const engine = piperEngineRef.current;
+      if (!engine || installingVoiceId) return;
+      setInstallingVoiceId(voiceId);
+      setVoiceManagementNotice(null);
+      try {
+        const report = await engine.installVoice(voiceId, forceRedownload);
+        setVoiceValidationResult(report);
+        await refreshPiperStatus();
+        await handleLoadVoiceCatalog(false);
+        handleSelectPiperVoice(voiceId);
+        setVoiceManagementNotice(`Installed and validated local voice '${report.id}'.`);
+      } catch (err) {
+        setVoiceManagementNotice(
+          err instanceof Error ? err.message : `Failed to install voice '${voiceId}'.`
+        );
+      } finally {
+        setInstallingVoiceId(null);
+      }
+    },
+    [handleLoadVoiceCatalog, handleSelectPiperVoice, installingVoiceId, refreshPiperStatus]
+  );
+
+  const handleValidatePiperVoice = useCallback(async (voiceId: string) => {
+    const engine = piperEngineRef.current;
+    if (!engine) return;
+    setValidatingVoiceId(voiceId);
+    setVoiceManagementNotice(null);
+    try {
+      const report = await engine.validateVoice(voiceId);
+      setVoiceValidationResult(report);
+    } catch (err) {
+      setVoiceManagementNotice(
+        err instanceof Error ? err.message : `Validation failed for '${voiceId}'.`
+      );
+    } finally {
+      setValidatingVoiceId(null);
+    }
+  }, []);
+
+  const handleSetDefaultPiperVoice = useCallback(
+    async (voiceId: string) => {
+      const engine = piperEngineRef.current;
+      if (!engine) return;
+      setVoiceManagementNotice(null);
+      try {
+        const res = await engine.setDefaultVoice(voiceId);
+        setDefaultPiperVoice(res.defaultVoice);
+        await refreshPiperStatus();
+        await handleLoadVoiceCatalog(false);
+        handleSelectPiperVoice(res.defaultVoice);
+        setVoiceManagementNotice(`Default local voice set to '${res.defaultVoice}'.`);
+      } catch (err) {
+        setVoiceManagementNotice(
+          err instanceof Error ? err.message : `Failed to set default voice '${voiceId}'.`
+        );
+      }
+    },
+    [handleLoadVoiceCatalog, handleSelectPiperVoice, refreshPiperStatus]
+  );
+
+  const handleRemovePiperVoice = useCallback(
+    async (voiceId: string) => {
+      const engine = piperEngineRef.current;
+      if (!engine || removingVoiceId) return;
+      setRemovingVoiceId(voiceId);
+      setVoiceManagementNotice(null);
+      try {
+        if (prefsRef.current.selectedPiperVoice === voiceId) {
+          stopPlayback();
+        }
+        const res = await engine.removeVoice(voiceId);
+        await refreshPiperStatus();
+        await handleLoadVoiceCatalog(false);
+        setVoiceManagementNotice(
+          `Removed unused local voice '${res.removed}' (freed ${(res.freedBytes / (1024 * 1024)).toFixed(1)} MB).`
+        );
+      } catch (err) {
+        setVoiceManagementNotice(
+          err instanceof Error ? err.message : `Failed to remove voice '${voiceId}'.`
+        );
+      } finally {
+        setRemovingVoiceId(null);
+      }
+    },
+    [handleLoadVoiceCatalog, refreshPiperStatus, removingVoiceId, stopPlayback]
+  );
+
+  const handlePreviewSpecificPiperVoice = useCallback(
+    async (voiceId: string) => {
+      const engine = piperEngineRef.current;
+      if (!engine) return;
+      stopPlayback();
+      setSpeechError(null);
+      setPreviewingVoice(true);
+      try {
+        await engine.previewVoice(voiceId, prefsRef.current.speed, prefsRef.current.volume);
+      } catch (err) {
+        setVoiceManagementNotice(
+          err instanceof Error ? err.message : `Unable to preview '${voiceId}'.`
+        );
+      } finally {
+        setPreviewingVoice(false);
+      }
+    },
+    [stopPlayback]
+  );
+
   const handleSelectAiVoice = useCallback(
     (voiceId: string) => {
       setPrefs((prev) => ({ ...prev, selectedAiVoice: voiceId }));
@@ -1428,34 +2578,34 @@ export default function App() {
   const handlePreviewVoice = useCallback(async () => {
     stopPlayback();
     setSpeechError(null);
+    const activePrefs = prefsRef.current;
+    const resolved = resolveActiveEngine(activePrefs);
+    if (!resolved.ok) {
+      setSpeechError(resolved.error);
+      return;
+    }
     setPreviewingVoice(true);
     try {
-      const activePrefs = prefsRef.current;
-      const useAi = activePrefs.ttsProvider === 'gemini' && aiAvailable && isOnlineRef.current;
-      if (useAi) {
-        await aiEngineRef.current!.previewVoice(
-          activePrefs.selectedAiVoice,
-          activePrefs.speed,
-          activePrefs.volume,
-          {
+      const { providerId, engine, voiceId } = resolved;
+      await engine.previewVoice(
+        voiceId,
+        activePrefs.speed,
+        activePrefs.volume,
+        providerId === 'gemini'
+          ? {
             styleId: activePrefs.narrationStyle,
             stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
           }
-        );
-      } else {
-        await browserEngineRef.current!.previewVoice(
-          activePrefs.selectedBrowserVoiceURI,
-          activePrefs.speed,
-          activePrefs.volume,
-          { pitch: activePrefs.pitch }
-        );
-      }
+          : providerId === 'browser'
+            ? { pitch: activePrefs.pitch }
+            : undefined
+      );
     } catch (err) {
       setSpeechError(err instanceof Error ? err.message : 'Unable to preview voice.');
     } finally {
       setPreviewingVoice(false);
     }
-  }, [aiAvailable, stopPlayback]);
+  }, [resolveActiveEngine, stopPlayback]);
 
   // Read arbitrary user-selected text immediately
   const handleReadSelection = useCallback(
@@ -1469,9 +2619,14 @@ export default function App() {
       const runId = playRunIdRef.current;
 
       const activePrefs = prefsRef.current;
-      const useAi = activePrefs.ttsProvider === 'gemini' && aiAvailable && isOnlineRef.current;
-      const engine = useAi ? aiEngineRef.current! : browserEngineRef.current!;
-      setPlaybackStatus(useAi ? 'loading' : 'playing');
+      const resolved = resolveActiveEngine(activePrefs);
+      if (!resolved.ok) {
+        setSpeechError(resolved.error);
+        setPlaybackStatus('idle');
+        return;
+      }
+      const { engine, voiceId, isAudioStream } = resolved;
+      setPlaybackStatus(isAudioStream ? 'loading' : 'playing');
 
       void engine.speak(
         {
@@ -1479,7 +2634,7 @@ export default function App() {
           rate: activePrefs.speed,
           volume: activePrefs.volume,
           pitch: activePrefs.pitch,
-          voiceId: useAi ? activePrefs.selectedAiVoice : activePrefs.selectedBrowserVoiceURI,
+          voiceId,
           styleId: activePrefs.narrationStyle,
           stylePrompt: getNarrationStylePrompt(activePrefs.narrationStyle),
         },
@@ -1804,9 +2959,10 @@ export default function App() {
     [searchMatches]
   );
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (scoped to PDF Reader workspace)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (activeSectionRef.current !== 'reader') return;
       const target = e.target as HTMLElement | null;
       const isEditable =
         target &&
@@ -1826,39 +2982,129 @@ export default function App() {
       if (e.code === 'Space') {
         e.preventDefault();
         handlePlayPause();
+      } else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        handleStopNarration();
       } else if (e.key === 'ArrowRight' && e.shiftKey) {
         e.preventDefault();
         handleNextParagraph();
       } else if (e.key === 'ArrowLeft' && e.shiftKey) {
         e.preventDefault();
         handlePrevParagraph();
+      } else if ((e.key === 'ArrowRight' || e.key.toLowerCase() === 'l') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        handleSkipSeconds(10);
+      } else if ((e.key === 'ArrowLeft' || e.key.toLowerCase() === 'j') && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        handleSkipSeconds(-10);
+      } else if (e.key === '.' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        handleNextSentence();
+      } else if (e.key === ',' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        handlePrevSentence();
+      } else if (e.key === ']' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        handleSpeedChange(Math.min(2.0, Number((prefsRef.current.speed + 0.25).toFixed(2))));
+      } else if (e.key === '[' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        handleSpeedChange(Math.max(0.5, Number((prefsRef.current.speed - 0.25).toFixed(2))));
+      } else if (e.key.toLowerCase() === 'm' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        if (prefsRef.current.volume > 0) {
+          lastNonZeroVolumeRef.current = prefsRef.current.volume;
+          handleVolumeChange(0);
+        } else {
+          handleVolumeChange(lastNonZeroVolumeRef.current || 1);
+        }
+      } else if (e.key.toLowerCase() === 'r' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        handleResumeFromCheckpoint();
+      } else if (e.key.toLowerCase() === 't' && !e.metaKey && !e.ctrlKey) {
+        e.preventDefault();
+        const order: Array<'off' | 'end_of_page' | number> = ['off', 5, 15, 30, 60, 'end_of_page'];
+        const curIdx = order.indexOf(sleepTimerModeRef.current);
+        handleSelectSleepTimer(order[(curIdx + 1) % order.length]);
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleNextParagraph, handlePlayPause, handlePrevParagraph]);
+  }, [
+    handleNextParagraph,
+    handleNextSentence,
+    handlePlayPause,
+    handlePrevParagraph,
+    handlePrevSentence,
+    handleResumeFromCheckpoint,
+    handleSelectSleepTimer,
+    handleSkipSeconds,
+    handleSpeedChange,
+    handleStopNarration,
+    handleVolumeChange,
+  ]);
 
-  const totalSeconds = useMemo(
-    () => getTotalDurationSeconds(readingQueue, prefs.speed),
-    [readingQueue, prefs.speed]
-  );
-  const elapsedSeconds = useMemo(
-    () => getElapsedSeconds(readingQueue, activeQueueIndex, prefs.speed),
-    [readingQueue, activeQueueIndex, prefs.speed]
-  );
+  const totalSeconds = useMemo(() => {
+    const safeSpeed = Math.max(0.5, Math.min(2.0, prefs.speed || 1));
+    const segments = audioSyncSessionRef.current?.getSegments();
+    if (!segments || segments.length !== readingQueue.length) {
+      return getTotalDurationSeconds(readingQueue, safeSpeed);
+    }
+    let sum = 0;
+    for (let i = 0; i < readingQueue.length; i += 1) {
+      const seg = segments[i];
+      if (seg?.status === 'skipped') continue;
+      const baseSec =
+        seg && seg.actualDurationMs !== null
+          ? seg.actualDurationMs / 1000
+          : readingQueue[i].estimatedSecondsAt1x;
+      sum += baseSec / safeSpeed;
+    }
+    return sum;
+  }, [readingQueue, prefs.speed, syncManifestRevision]);
+
+  const elapsedSeconds = useMemo(() => {
+    const safeSpeed = Math.max(0.5, Math.min(2.0, prefs.speed || 1));
+    const segments = audioSyncSessionRef.current?.getSegments();
+    if (!segments || segments.length !== readingQueue.length || readingQueue.length === 0) {
+      return getElapsedSeconds(readingQueue, activeQueueIndex, safeSpeed);
+    }
+    const clampedIdx = Math.max(0, Math.min(activeQueueIndex, readingQueue.length - 1));
+    let elapsed = 0;
+    for (let i = 0; i < clampedIdx; i += 1) {
+      const seg = segments[i];
+      if (seg?.status === 'skipped') continue;
+      const baseSec =
+        seg && seg.actualDurationMs !== null
+          ? seg.actualDurationMs / 1000
+          : readingQueue[i].estimatedSecondsAt1x;
+      elapsed += baseSec / safeSpeed;
+    }
+    if (activeSegmentCurrentTimeMs > 0) {
+      elapsed += (activeSegmentCurrentTimeMs / 1000) / safeSpeed;
+    }
+    return elapsed;
+  }, [readingQueue, activeQueueIndex, prefs.speed, activeSegmentCurrentTimeMs, syncManifestRevision]);
 
   const sampleDocs = useMemo(() => libraryDocs.filter((d) => d.isSample), [libraryDocs]);
 
+  const clientTelemetry = piperEngineRef.current!.getTelemetrySnapshot();
+  const prefetchStats = piperEngineRef.current!.getPrefetchStats();
+  const historyTotalAudioSec = useMemo(
+    () => generationHistory.reduce((sum, entry) => sum + (entry.durationSec || 0), 0),
+    [generationHistory]
+  );
+  const estimatedQueueRemainingSec = Math.max(0, totalSeconds - elapsedSeconds);
+
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#EAEFF5] text-slate-900 dark:bg-[#080E1A] dark:text-slate-100">
+    <div className="flex h-screen flex-col md:flex-row overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Drag-and-Drop Overlay */}
       {isDraggingFile && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 backdrop-blur-xs">
           <div className="rounded-xl border-2 border-dashed border-blue-400 bg-white px-10 py-8 text-center shadow-xl dark:bg-slate-900">
             <FileUp className="mx-auto mb-3 h-8 w-8 text-blue-600 dark:text-blue-400" />
             <div className="font-display text-lg font-bold text-slate-900 dark:text-white">
-              Drop PDF to open in SmartPDF
+              Drop PDF to open in PDF Reader
             </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Text will be extracted for synchronized audio narration and saved locally.
@@ -1867,14 +3113,233 @@ export default function App() {
         </div>
       )}
 
-      {/* Top Reading Toolbar */}
-      <TopBar
+      {/* Primary Dashboard Navigation */}
+      <DashboardNav
+        activeSection={activeSection}
+        onSelectSection={(sec) => {
+          setActiveSection(sec);
+          if (sec === 'voices' && piperVoiceCatalog.length === 0) {
+            void handleLoadVoiceCatalog(false);
+          }
+        }}
+        theme={prefs.theme}
+        onToggleTheme={() =>
+          setPrefs((prev) => ({ ...prev, theme: prev.theme === 'dark' ? 'light' : 'dark' }))
+        }
+        piperAvailable={piperAvailable}
+        isOnline={isOnline}
+        retryingConnection={retryingProvider}
+        onRetryConnection={() => void handleRetryProvider()}
+        historyCount={generationHistory.length}
+        cachedAudioCount={audioCacheStats.count}
+        voicesCount={piperVoices.length}
+        activeDocumentTitle={activeDocMeta?.title ?? null}
+      />
+
+      {/* Dedicated Section Canvas */}
+      <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        {activeSection === 'tts' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <TextToSpeechSection
+              piperEngine={piperEngineRef.current!}
+              piperAvailable={piperAvailable}
+              piperVoices={piperVoices}
+              piperCatalog={piperVoiceCatalog}
+              selectedPiperVoice={prefs.selectedPiperVoice}
+              voiceSelectionMode={prefs.voiceSelectionMode}
+              speed={prefs.speed}
+              volume={prefs.volume}
+              spokenContent={prefs.spokenContent}
+              prefillRequest={ttsPrefillRequest}
+              onSelectPiperVoice={handleSelectPiperVoice}
+              onChangeVoiceSelectionMode={(mode) =>
+                setPrefs((prev) => ({ ...prev, voiceSelectionMode: mode }))
+              }
+              onSpeedChange={handleSpeedChange}
+              onVolumeChange={handleVolumeChange}
+              onRetryConnection={() => void handleRetryProvider()}
+              onRecordHistory={handleRecordHistory}
+              onOpenAudioLibrary={() => setActiveSection('audio')}
+              onGoToVoices={() => {
+                setActiveSection('voices');
+                if (piperVoiceCatalog.length === 0) void handleLoadVoiceCatalog(false);
+              }}
+            />
+          </div>
+        )}
+
+        {activeSection === 'voices' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense
+              fallback={
+                <div className="flex h-48 items-center justify-center text-sm text-[#475569] dark:text-[#94A3B8]">
+                  Loading Voice Library…
+                </div>
+              }
+            >
+              <VoiceLibrarySection
+                piperVoices={piperVoices}
+                defaultPiperVoice={defaultPiperVoice}
+                selectedPiperVoice={prefs.selectedPiperVoice}
+                unavailableModels={unavailablePiperModels}
+                catalog={piperVoiceCatalog}
+                loadingCatalog={loadingVoiceCatalog}
+                installingVoiceId={installingVoiceId}
+                validatingVoiceId={validatingVoiceId}
+                removingVoiceId={removingVoiceId}
+                previewingVoice={previewingVoice}
+                validationResult={voiceValidationResult}
+                notice={voiceManagementNotice}
+                errorMessage={speechError}
+                onRefreshVoices={() => void refreshPiperStatus()}
+                onLoadCatalog={(remote) => void handleLoadVoiceCatalog(remote)}
+                onSelectVoice={handleSelectPiperVoice}
+                onSetDefaultVoice={(voiceId) => void handleSetDefaultPiperVoice(voiceId)}
+                onValidateVoice={(voiceId) => void handleValidatePiperVoice(voiceId)}
+                onPreviewVoice={(voiceId) => void handlePreviewSpecificPiperVoice(voiceId)}
+                onInstallVoice={(voiceId, force) => void handleInstallPiperVoice(voiceId, force)}
+                onRemoveVoice={(voiceId) => void handleRemovePiperVoice(voiceId)}
+                onOpenVoiceTraining={() => setVoiceTrainingOpen(true)}
+                onDismissError={() => setSpeechError(null)}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {activeSection === 'audio' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense
+              fallback={
+                <div className="flex h-48 items-center justify-center text-sm text-[#475569] dark:text-[#94A3B8]">
+                  Loading Audio Library…
+                </div>
+              }
+            >
+              <AudioLibrarySection
+                backendMetrics={backendMetrics}
+                clearingCache={clearingAudioCache}
+                onClearLocalCache={handleClearAudioCache}
+                onClearServerCache={handleClearServerCache}
+                onSendToTts={(clipText, voiceId) =>
+                  handleSendToTts(clipText, voiceId, prefs.speed, false)
+                }
+                onGoToTts={() => setActiveSection('tts')}
+                onCacheUpdated={() => {
+                  void refreshAudioCacheStats();
+                  void refreshBackendMetrics();
+                }}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {activeSection === 'history' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense
+              fallback={
+                <div className="flex h-48 items-center justify-center text-sm text-[#475569] dark:text-[#94A3B8]">
+                  Loading Generation History…
+                </div>
+              }
+            >
+              <GenerationHistorySection
+                entries={generationHistory}
+                onReplayEntry={(entry) =>
+                  handleSendToTts(entry.inputText, entry.voiceId, entry.speed, true)
+                }
+                onDeleteEntry={handleDeleteHistoryEntry}
+                onClearHistory={handleClearHistory}
+                onGoToTts={() => setActiveSection('tts')}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {activeSection === 'performance' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense
+              fallback={
+                <div className="flex h-48 items-center justify-center text-sm text-[#475569] dark:text-[#94A3B8]">
+                  Loading Performance Monitor…
+                </div>
+              }
+            >
+              <PerformanceSection
+                piperAvailable={piperAvailable}
+                selectedVoiceId={prefs.selectedPiperVoice}
+                activeFrontendTasks={playbackStatus === 'loading' ? 1 : 0}
+                appStartedAt={appStartedAtRef.current}
+                estimatedQueueRemainingSec={estimatedQueueRemainingSec}
+                historyTotalAudioSec={historyTotalAudioSec}
+                backendMetrics={backendMetrics}
+                clientTelemetry={clientTelemetry}
+                prefetchStats={prefetchStats}
+                localCacheBytes={audioCacheStats.totalBytes}
+                localCacheCount={audioCacheStats.count}
+                refreshing={refreshingMetrics}
+                autoRefresh={performanceAutoRefresh}
+                onToggleAutoRefresh={setPerformanceAutoRefresh}
+                onRefresh={() => {
+                  void refreshBackendMetrics();
+                  void refreshAudioCacheStats();
+                }}
+                onResetCounters={() => {
+                  piperEngineRef.current?.resetTelemetry();
+                }}
+                onCancelPrefetches={() => {
+                  piperEngineRef.current?.cancelPrefetches();
+                  setTelemetryTick((t) => t + 1);
+                  void refreshBackendMetrics();
+                }}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {activeSection === 'settings' && (
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            <Suspense
+              fallback={
+                <div className="flex h-48 items-center justify-center text-sm text-[#475569] dark:text-[#94A3B8]">
+                  Loading Settings…
+                </div>
+              }
+            >
+              <SettingsSection
+                prefs={prefs}
+                piperAvailable={piperAvailable}
+                piperApiKey={piperApiKey}
+                aiAvailable={aiAvailable}
+                isOnline={isOnline}
+                retryingConnection={retryingProvider}
+                localCacheCount={audioCacheStats.count}
+                localCacheBytes={audioCacheStats.totalBytes}
+                historyCount={generationHistory.length}
+                onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+                onUpdateSpokenContent={handleUpdateSpokenContent}
+                onChangePiperApiKey={handleChangePiperApiKey}
+                onProviderChange={handleProviderChange}
+                onToggleExternalProviders={handleToggleExternalProviders}
+                onRetryConnection={() => void handleRetryProvider()}
+                onClearLocalCache={handleClearAudioCache}
+                onClearServerCache={handleClearServerCache}
+                onClearHistory={handleClearHistory}
+              />
+            </Suspense>
+          </div>
+        )}
+
+        {activeSection === 'reader' && (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[#EAEFF5] dark:bg-[#080E1A]">
+            {/* Top Reading Toolbar */}
+            <TopBar
         documentTitle={activeDocMeta?.title ?? null}
         currentPage={currentPage}
         pageCount={pdfDoc?.numPages ?? 0}
         zoom={zoom}
         theme={prefs.theme}
         isOnline={isOnline}
+        piperAvailable={piperAvailable}
         isFullscreen={isFullscreen}
         leftSidebarOpen={leftSidebarOpen}
         rightSidebarOpen={rightSidebarOpen}
@@ -2020,6 +3485,10 @@ export default function App() {
           assistantMessages={assistantMessages}
           assistantLoading={assistantLoading}
           assistantError={assistantError}
+          decisions={preprocessingDecisions}
+          spokenContent={prefs.spokenContent}
+          openInspectorNonce={openInspectorNonce}
+          onUpdateSpokenContent={handleUpdateSpokenContent}
           onAddBookmark={(title) => void handleAddBookmark(title)}
           onDeleteBookmark={(id) => void handleDeleteBookmark(id)}
           onJumpToPage={handleJumpToPage}
@@ -2046,8 +3515,13 @@ export default function App() {
         narrationStyle={prefs.narrationStyle}
         readingMode={readingMode}
         ttsProvider={prefs.ttsProvider}
+        allowExternalTtsProviders={prefs.allowExternalTtsProviders}
+        piperAvailable={piperAvailable}
+        piperVoices={piperVoices}
+        selectedPiperVoice={prefs.selectedPiperVoice}
         aiAvailable={aiAvailable}
         isOnline={isOnline}
+        retryingProvider={retryingProvider}
         browserVoices={browserVoices}
         selectedBrowserVoiceURI={prefs.selectedBrowserVoiceURI}
         aiVoices={aiVoices}
@@ -2058,10 +3532,35 @@ export default function App() {
         speechError={speechError}
         wordHighlightActive={wordBoundarySeen}
         checkpoint={checkpoint}
+        cachedAudioCount={audioCacheStats.count}
+        cachedAudioBytes={audioCacheStats.totalBytes}
+        clearingAudioCache={clearingAudioCache}
+        onClearAudioCache={() => void handleClearAudioCache()}
+        defaultPiperVoice={defaultPiperVoice}
+        unavailablePiperModels={unavailablePiperModels}
+        piperVoiceCatalog={piperVoiceCatalog}
+        loadingVoiceCatalog={loadingVoiceCatalog}
+        installingVoiceId={installingVoiceId}
+        validatingVoiceId={validatingVoiceId}
+        removingVoiceId={removingVoiceId}
+        voiceValidationResult={voiceValidationResult}
+        voiceManagementNotice={voiceManagementNotice}
+        onLoadVoiceCatalog={(remote) => void handleLoadVoiceCatalog(remote)}
+        onInstallPiperVoice={(voiceId, force) => void handleInstallPiperVoice(voiceId, force)}
+        onRemovePiperVoice={(voiceId) => void handleRemovePiperVoice(voiceId)}
+        onSetDefaultPiperVoice={(voiceId) => void handleSetDefaultPiperVoice(voiceId)}
+        onValidatePiperVoice={(voiceId) => void handleValidatePiperVoice(voiceId)}
+        onPreviewSpecificPiperVoice={(voiceId) => void handlePreviewSpecificPiperVoice(voiceId)}
+        onOpenVoiceTrainingStudio={() => setVoiceTrainingOpen(true)}
         onPlayPause={handlePlayPause}
         onStop={handleStopNarration}
+        onRestart={handleRestartNarration}
         onPrevParagraph={handlePrevParagraph}
         onNextParagraph={handleNextParagraph}
+        onPrevSentence={handlePrevSentence}
+        onNextSentence={handleNextSentence}
+        onSkipBackward={() => handleSkipSeconds(-10)}
+        onSkipForward={() => handleSkipSeconds(10)}
         onPrevPage={handleAudioPrevPage}
         onNextPage={handleAudioNextPage}
         onSeekIndex={handleSeekIndex}
@@ -2070,8 +3569,18 @@ export default function App() {
         onPitchChange={handlePitchChange}
         onNarrationStyleChange={handleNarrationStyleChange}
         onReadingModeChange={setReadingMode}
+        autoPageNavigation={prefs.autoPageNavigation}
+        onToggleAutoPageNavigation={handleToggleAutoPageNavigation}
+        sleepTimerMode={sleepTimerMode}
+        sleepTimerRemainingSec={sleepTimerRemainingSec}
+        onSelectSleepTimer={handleSelectSleepTimer}
+        onResumeFromCheckpoint={handleResumeFromCheckpoint}
         onProviderChange={handleProviderChange}
+        onToggleExternalProviders={handleToggleExternalProviders}
+        onRetryProvider={() => void handleRetryProvider()}
         onSelectBrowserVoice={handleSelectBrowserVoice}
+        onSelectPiperVoice={handleSelectPiperVoice}
+        onRefreshPiperVoices={() => void refreshPiperStatus()}
         onSelectAiVoice={handleSelectAiVoice}
         onLanguageFilterChange={(lang) => setPrefs((prev) => ({ ...prev, languageFilter: lang }))}
         onGenderFilterChange={(gender: VoiceGender) =>
@@ -2080,7 +3589,32 @@ export default function App() {
         onPreviewVoice={() => void handlePreviewVoice()}
         onDismissError={() => setSpeechError(null)}
         onJumpToCheckpoint={handleJumpToCheckpoint}
+        spokenContent={prefs.spokenContent}
+        skippedDecisionCount={skippedDecisionCount}
+        transformedDecisionCount={transformedDecisionCount}
+        onUpdateSpokenContent={handleUpdateSpokenContent}
+        onOpenDecisionInspector={() => {
+          setRightSidebarOpen(true);
+          setOpenInspectorNonce((n) => n + 1);
+        }}
       />
+          </div>
+        )}
+      </main>
+
+      {voiceTrainingOpen && piperEngineRef.current && (
+        <Suspense fallback={null}>
+          <VoiceTrainingModal
+            open={voiceTrainingOpen}
+            piperEngine={piperEngineRef.current}
+            installedVoices={piperVoices}
+            onClose={() => setVoiceTrainingOpen(false)}
+            onVoiceActivated={async () => {
+              await refreshPiperStatus();
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

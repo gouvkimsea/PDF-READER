@@ -360,7 +360,7 @@ export function getInterSentencePauseMs(
   speed = 1.0
 ): number {
   const safeSpeed = Math.max(0.5, Math.min(2.0, speed || 1.0));
-  const baseMs = isPageBreak ? 420 : isParagraphBreak ? 300 : 120;
+  const baseMs = isPageBreak ? 380 : isParagraphBreak ? 280 : 90;
   return Math.round(baseMs / Math.sqrt(safeSpeed));
 }
 

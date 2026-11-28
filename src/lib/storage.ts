@@ -24,18 +24,33 @@ const STORE_PREFERENCES = 'preferences';
 const PREFS_KEY = 'smartpdf_user_preferences_v1';
 const LAST_DOC_KEY = 'smartpdf_last_doc_id_v1';
 
+export const DEFAULT_SPOKEN_CONTENT_PREFERENCES = {
+  includeHeadings: true,
+  includeBody: true,
+  includeTables: true,
+  includeFootnotes: false,
+  includeHeadersFooters: false,
+  mathExpressions: true,
+  abbreviations: true,
+};
+
 export const DEFAULT_PREFERENCES: UserPreferences = {
   theme: 'light',
   speed: 1.0,
   volume: 1.0,
   pitch: 0.98,
-  ttsProvider: 'browser',
+  ttsProvider: 'piper',
   userChosenProvider: false,
+  allowExternalTtsProviders: false,
   narrationStyle: 'audiobook',
   selectedBrowserVoiceURI: '',
+  selectedPiperVoice: 'en_US-lessac-medium',
   selectedAiVoice: 'Kore',
   languageFilter: 'all',
   genderFilter: 'all',
+  voiceSelectionMode: 'auto',
+  autoPageNavigation: true,
+  spokenContent: { ...DEFAULT_SPOKEN_CONTENT_PREFERENCES },
 };
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -91,15 +106,37 @@ function reqToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+function normalizeLoadedPreferences(parsed: Partial<UserPreferences>): UserPreferences {
+  const allowExternal = Boolean(parsed.allowExternalTtsProviders);
+  let provider = parsed.ttsProvider ?? DEFAULT_PREFERENCES.ttsProvider;
+  // Always make local Piper the automatic default unless the user explicitly chose another local/allowed provider.
+  if (!parsed.userChosenProvider) {
+    provider = 'piper';
+  }
+  if (!allowExternal && provider === 'gemini') {
+    provider = 'piper';
+  }
+  return {
+    ...DEFAULT_PREFERENCES,
+    ...parsed,
+    allowExternalTtsProviders: allowExternal,
+    ttsProvider: provider,
+    voiceSelectionMode: parsed.voiceSelectionMode === 'manual' ? 'manual' : 'auto',
+    autoPageNavigation:
+      typeof parsed.autoPageNavigation === 'boolean' ? parsed.autoPageNavigation : true,
+    spokenContent: {
+      ...DEFAULT_SPOKEN_CONTENT_PREFERENCES,
+      ...(parsed.spokenContent ?? {}),
+    },
+  };
+}
+
 export function loadPreferences(): UserPreferences {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return { ...DEFAULT_PREFERENCES };
     const parsed = JSON.parse(raw) as Partial<UserPreferences>;
-    return {
-      ...DEFAULT_PREFERENCES,
-      ...parsed,
-    };
+    return normalizeLoadedPreferences(parsed);
   } catch {
     return { ...DEFAULT_PREFERENCES };
   }
@@ -113,10 +150,7 @@ export async function loadPreferencesFromDB(): Promise<UserPreferences | null> {
       tx.objectStore(STORE_PREFERENCES).get('userPreferences')
     );
     if (!row?.value) return null;
-    return {
-      ...DEFAULT_PREFERENCES,
-      ...row.value,
-    };
+    return normalizeLoadedPreferences(row.value);
   } catch {
     return null;
   }
@@ -229,7 +263,7 @@ export async function deleteDocument(id: string): Promise<void> {
   });
 }
 
-export const EXTRACTION_CACHE_VERSION = 3;
+export const EXTRACTION_CACHE_VERSION = 4;
 
 export interface StoredExtractedTextRecord {
   docId: string;
@@ -409,29 +443,225 @@ export interface CachedAudioClip {
   cacheKey: string;
   provider: string;
   voiceId: string;
+  modelVersion?: string;
+  settingsSignature?: string;
+  sourceText?: string;
+  displayName?: string;
+  folder?: string;
+  durationSec?: number;
+  pinned?: boolean;
+  alignmentMode?: 'piper-phoneme-duration' | 'sentence-only';
+  wordTimestamps?: Array<{
+    startMs: number;
+    endMs: number;
+    charStart: number;
+    charEnd: number;
+  }>;
   mimeType: string;
   blob: Blob;
+  sizeBytes?: number;
   createdAt: number;
+  expiresAt?: number;
+  lastAccessedAt?: number;
 }
 
-export async function getCachedAudio(cacheKey: string): Promise<CachedAudioClip | null> {
+export interface AudioCacheMatchCriteria {
+  provider?: string;
+  voiceId?: string;
+  modelVersion?: string;
+  settingsSignature?: string;
+}
+
+export interface AudioCacheStatsSummary {
+  count: number;
+  totalBytes: number;
+}
+
+export const DEFAULT_AUDIO_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+export const MAX_AUDIO_CACHE_ENTRIES = 200;
+export const MAX_AUDIO_CACHE_BYTES = 48 * 1024 * 1024;
+
+function readBlobSliceBytes(blob: Blob, start: number, end: number): Promise<Uint8Array> {
+  const slice = blob.slice(start, end);
+  if (typeof slice.arrayBuffer === 'function') {
+    return slice.arrayBuffer().then((buf) => new Uint8Array(buf));
+  }
+  return Promise.resolve(new Uint8Array(0));
+}
+
+export async function isValidWavBlob(
+  blob: Blob,
+  expectedSizeBytes?: number
+): Promise<boolean> {
+  if (!blob || blob.size < 4) return false;
+  if (
+    typeof expectedSizeBytes === 'number' &&
+    expectedSizeBytes > 0 &&
+    blob.size !== expectedSizeBytes
+  ) {
+    return false;
+  }
+  try {
+    const header = await readBlobSliceBytes(blob, 0, Math.min(12, blob.size));
+    if (header.length < 4) return false;
+    const isRiff =
+      header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46;
+    if (!isRiff) return false;
+    if (blob.size >= 12) {
+      const isWave =
+        header.length >= 12 &&
+        header[8] === 0x57 &&
+        header[9] === 0x41 &&
+        header[10] === 0x56 &&
+        header[11] === 0x45;
+      if (!isWave) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function getCachedAudio(
+  cacheKey: string,
+  expectedMatch?: AudioCacheMatchCriteria
+): Promise<CachedAudioClip | null> {
   try {
     const db = await openDB();
     const tx = db.transaction(STORE_AUDIO_CACHE, 'readonly');
     const item = await reqToPromise<CachedAudioClip | undefined>(
       tx.objectStore(STORE_AUDIO_CACHE).get(cacheKey)
     );
-    return item ?? null;
+    if (!item) return null;
+
+    const now = Date.now();
+    const expiresAt = item.expiresAt ?? item.createdAt + DEFAULT_AUDIO_CACHE_TTL_MS;
+    if (!item.pinned && now >= expiresAt) {
+      void deleteCachedAudioEntry(cacheKey);
+      return null;
+    }
+
+    if (expectedMatch) {
+      if (expectedMatch.provider !== undefined && item.provider !== expectedMatch.provider) {
+        return null;
+      }
+      if (expectedMatch.voiceId !== undefined && item.voiceId !== expectedMatch.voiceId) {
+        return null;
+      }
+      if (
+        expectedMatch.modelVersion !== undefined &&
+        (item.modelVersion ?? '') !== expectedMatch.modelVersion
+      ) {
+        return null;
+      }
+      if (
+        expectedMatch.settingsSignature !== undefined &&
+        (item.settingsSignature ?? '') !== expectedMatch.settingsSignature
+      ) {
+        return null;
+      }
+    }
+
+    const validWav = await isValidWavBlob(item.blob, item.sizeBytes);
+    if (!validWav) {
+      void deleteCachedAudioEntry(cacheKey);
+      return null;
+    }
+
+    // Refresh LRU timestamp non-blockingly so hot clips resist eviction
+    try {
+      const wtx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
+      wtx.objectStore(STORE_AUDIO_CACHE).put({ ...item, lastAccessedAt: now });
+    } catch {
+      // Non-fatal LRU touch failure
+    }
+
+    return item;
   } catch {
     return null;
   }
 }
 
-export async function putCachedAudio(clip: CachedAudioClip): Promise<void> {
+export async function deleteCachedAudioEntry(cacheKey: string): Promise<void> {
   try {
     const db = await openDB();
     const tx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
-    tx.objectStore(STORE_AUDIO_CACHE).put(clip);
+    tx.objectStore(STORE_AUDIO_CACHE).delete(cacheKey);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore delete failure
+  }
+}
+
+export async function putCachedAudio(clip: CachedAudioClip): Promise<void> {
+  try {
+    if (!(await isValidWavBlob(clip.blob))) {
+      return;
+    }
+    const now = Date.now();
+    const normalizedClip: CachedAudioClip = {
+      ...clip,
+      sizeBytes: clip.sizeBytes ?? clip.blob.size,
+      expiresAt: clip.expiresAt ?? clip.createdAt + DEFAULT_AUDIO_CACHE_TTL_MS,
+      lastAccessedAt: clip.lastAccessedAt ?? now,
+    };
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    store.put(normalizedClip);
+
+    const records: Array<{
+      cacheKey: string;
+      accessAt: number;
+      expiresAt: number;
+      sizeBytes: number;
+      pinned: boolean;
+    }> = [];
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const val = cursor.value as CachedAudioClip;
+        const sizeBytes = val.sizeBytes ?? val.blob?.size ?? 0;
+        const expiresAt = val.expiresAt ?? (val.createdAt ?? 0) + DEFAULT_AUDIO_CACHE_TTL_MS;
+        if (!val.pinned && now >= expiresAt) {
+          cursor.delete();
+        } else {
+          records.push({
+            cacheKey: val.cacheKey,
+            accessAt: val.lastAccessedAt ?? val.createdAt ?? 0,
+            expiresAt,
+            sizeBytes,
+            pinned: Boolean(val.pinned),
+          });
+        }
+        cursor.continue();
+      };
+      cursorReq.onerror = () => reject(cursorReq.error);
+    });
+
+    let totalBytes = records.reduce((sum, r) => sum + r.sizeBytes, 0);
+    if (records.length > MAX_AUDIO_CACHE_ENTRIES || totalBytes > MAX_AUDIO_CACHE_BYTES) {
+      records.sort((a, b) => a.accessAt - b.accessAt);
+      let remainingCount = records.length;
+      for (const rec of records) {
+        if (remainingCount <= MAX_AUDIO_CACHE_ENTRIES && totalBytes <= MAX_AUDIO_CACHE_BYTES) {
+          break;
+        }
+        if (rec.pinned) continue;
+        store.delete(rec.cacheKey);
+        remainingCount--;
+        totalBytes = Math.max(0, totalBytes - rec.sizeBytes);
+      }
+    }
+
     await new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
@@ -439,4 +669,257 @@ export async function putCachedAudio(clip: CachedAudioClip): Promise<void> {
   } catch {
     // Ignore cache quota errors gracefully
   }
+}
+
+export async function purgeExpiredCachedAudio(): Promise<number> {
+  try {
+    const now = Date.now();
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    let purged = 0;
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const val = cursor.value as CachedAudioClip;
+        const expiresAt = val.expiresAt ?? (val.createdAt ?? 0) + DEFAULT_AUDIO_CACHE_TTL_MS;
+        if (!val.pinned && now >= expiresAt) {
+          cursor.delete();
+          purged++;
+        }
+        cursor.continue();
+      };
+      cursorReq.onerror = () => reject(cursorReq.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return purged;
+  } catch {
+    return 0;
+  }
+}
+
+export async function getAudioCacheStats(): Promise<AudioCacheStatsSummary> {
+  try {
+    const now = Date.now();
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readonly');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    let count = 0;
+    let totalBytes = 0;
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const val = cursor.value as CachedAudioClip;
+        const expiresAt = val.expiresAt ?? (val.createdAt ?? 0) + DEFAULT_AUDIO_CACHE_TTL_MS;
+        if (val.pinned || now < expiresAt) {
+          count++;
+          totalBytes += val.sizeBytes ?? val.blob?.size ?? 0;
+        }
+        cursor.continue();
+      };
+      cursorReq.onerror = () => reject(cursorReq.error);
+    });
+    return { count, totalBytes };
+  } catch {
+    return { count: 0, totalBytes: 0 };
+  }
+}
+
+export async function clearAllCachedAudio(): Promise<number> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    const existingCount = await reqToPromise<number>(store.count());
+    store.clear();
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return existingCount;
+  } catch {
+    return 0;
+  }
+}
+
+export async function listCachedAudioEntries(): Promise<CachedAudioClip[]> {
+  try {
+    const now = Date.now();
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readonly');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    const all = await reqToPromise<CachedAudioClip[]>(store.getAll());
+    const valid = all
+      .filter((item) => {
+        const expiresAt = item.expiresAt ?? (item.createdAt ?? 0) + DEFAULT_AUDIO_CACHE_TTL_MS;
+        return Boolean(item.pinned) || now < expiresAt;
+      })
+      .sort((a, b) => (b.lastAccessedAt ?? b.createdAt ?? 0) - (a.lastAccessedAt ?? a.createdAt ?? 0));
+
+    for (const item of valid) {
+      if (
+        (typeof item.durationSec !== 'number' || item.durationSec <= 0) &&
+        item.blob &&
+        typeof item.blob.slice === 'function'
+      ) {
+        try {
+          const headerBytes = await readBlobSliceBytes(item.blob, 0, Math.min(44, item.blob.size));
+          if (headerBytes.byteLength >= 36) {
+            const view = new DataView(
+              headerBytes.buffer,
+              headerBytes.byteOffset,
+              headerBytes.byteLength
+            );
+            const byteRate = view.getUint32(28, true);
+            const dataBytes = Math.max(0, item.blob.size - 44);
+            if (byteRate > 0) {
+              item.durationSec = Number((dataBytes / byteRate).toFixed(2));
+            }
+          }
+        } catch {
+          // Ignore header read errors
+        }
+      }
+    }
+    return valid;
+  } catch {
+    return [];
+  }
+}
+
+export async function updateCachedAudioMetadata(
+  cacheKey: string,
+  patch: {
+    displayName?: string;
+    folder?: string;
+    pinned?: boolean;
+    durationSec?: number;
+  }
+): Promise<CachedAudioClip | null> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    const existing = await reqToPromise<CachedAudioClip | undefined>(store.get(cacheKey));
+    if (!existing) return null;
+    const updated: CachedAudioClip = {
+      ...existing,
+      ...patch,
+    };
+    store.put(updated);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    return updated;
+  } catch {
+    return null;
+  }
+}
+
+export async function reassignAudioFolderInDB(fromFolder: string, toFolder: string): Promise<void> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readwrite');
+    const store = tx.objectStore(STORE_AUDIO_CACHE);
+    await new Promise<void>((resolve, reject) => {
+      const cursorReq = store.openCursor();
+      cursorReq.onsuccess = () => {
+        const cursor = cursorReq.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const val = cursor.value as CachedAudioClip;
+        if ((val.folder || 'General') === fromFolder) {
+          cursor.update({ ...val, folder: toFolder });
+        }
+        cursor.continue();
+      };
+      cursorReq.onerror = () => reject(cursorReq.error);
+    });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore folder migration failure
+  }
+}
+
+export async function getCachedAudioByKeyRaw(cacheKey: string): Promise<CachedAudioClip | null> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_AUDIO_CACHE, 'readonly');
+    const item = await reqToPromise<CachedAudioClip | undefined>(
+      tx.objectStore(STORE_AUDIO_CACHE).get(cacheKey)
+    );
+    if (!item) return null;
+    const now = Date.now();
+    const expiresAt = item.expiresAt ?? (item.createdAt ?? 0) + DEFAULT_AUDIO_CACHE_TTL_MS;
+    if (now >= expiresAt) return null;
+    return item;
+  } catch {
+    return null;
+  }
+}
+
+const HISTORY_STORAGE_KEY = 'smartpdf_generation_history_v1';
+const MAX_HISTORY_ENTRIES = 250;
+
+export function loadGenerationHistory(): import('../types').GenerationHistoryEntry[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? (parsed as import('../types').GenerationHistoryEntry[])
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeGenerationHistory(entries: import('../types').GenerationHistoryEntry[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(entries.slice(0, MAX_HISTORY_ENTRIES)));
+  } catch {
+    // Ignore storage quota issues
+  }
+}
+
+export function appendGenerationHistory(
+  entry: import('../types').GenerationHistoryEntry
+): import('../types').GenerationHistoryEntry[] {
+  const existing = loadGenerationHistory().filter((item) => item.id !== entry.id);
+  const next = [entry, ...existing].slice(0, MAX_HISTORY_ENTRIES);
+  writeGenerationHistory(next);
+  return next;
+}
+
+export function deleteGenerationHistoryEntry(
+  id: string
+): import('../types').GenerationHistoryEntry[] {
+  const next = loadGenerationHistory().filter((item) => item.id !== id);
+  writeGenerationHistory(next);
+  return next;
+}
+
+export function clearGenerationHistory(): void {
+  writeGenerationHistory([]);
 }

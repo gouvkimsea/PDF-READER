@@ -9,7 +9,36 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
+const HOST = (process.env.HOST || '127.0.0.1').trim();
 const isProduction = process.env.NODE_ENV === 'production';
+const ALLOWED_OCR_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const AI_RATE_LIMIT_MAX = 45;
+const AI_RATE_LIMIT_WINDOW_MS = 60_000;
+const aiRateBuckets = new Map<string, number[]>();
+
+function checkAiRateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const clientIp = req.ip || req.socket.remoteAddress || 'local';
+  const now = Date.now();
+  const recent = (aiRateBuckets.get(clientIp) ?? []).filter(
+    (ts) => now - ts < AI_RATE_LIMIT_WINDOW_MS
+  );
+  if (recent.length >= AI_RATE_LIMIT_MAX) {
+    res.status(429).json({
+      error: 'Too many AI requests from this client. Please retry shortly.',
+    });
+    return;
+  }
+  recent.push(now);
+  aiRateBuckets.set(clientIp, recent);
+  if (aiRateBuckets.size > 1024) {
+    for (const [k, list] of aiRateBuckets.entries()) {
+      if (list.length === 0 || now - list[list.length - 1] >= AI_RATE_LIMIT_WINDOW_MS) {
+        aiRateBuckets.delete(k);
+      }
+    }
+  }
+  next();
+}
 
 const AI_VOICES = [
   { id: 'Kore', name: 'Kore', gender: 'female', language: 'en-US', description: 'Warm, articulate studio narrator' },
@@ -41,6 +70,8 @@ async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   app.use(express.json({ limit: '15mb' }));
+
+  app.use('/api/ai/', checkAiRateLimit);
 
   app.get('/api/ai/status', (_req, res) => {
     const client = createGenAIClient();
@@ -117,9 +148,8 @@ async function startServer() {
         mimeType: 'audio/wav',
         voiceName,
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Failed to generate AI voice audio.';
-      res.status(500).json({ error: message });
+    } catch {
+      res.status(500).json({ error: 'Failed to generate AI voice audio.' });
     }
   });
 
@@ -133,7 +163,13 @@ async function startServer() {
     }
 
     const imageBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '';
-    const mimeType = typeof req.body?.mimeType === 'string' ? req.body.mimeType : 'image/jpeg';
+    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'image/jpeg';
+    const mimeType = ALLOWED_OCR_MIME_TYPES.has(rawMime) ? rawMime : '';
+
+    if (!mimeType) {
+      res.status(400).json({ error: 'Unsupported OCR image format (use PNG, JPEG, or WebP).' });
+      return;
+    }
 
     if (!imageBase64 || imageBase64.length < 32) {
       res.status(400).json({ error: 'Valid base64 page image is required for OCR.' });
@@ -179,9 +215,8 @@ async function startServer() {
         : [];
 
       res.json({ paragraphs });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'OCR extraction failed.';
-      res.status(500).json({ error: message });
+    } catch {
+      res.status(500).json({ error: 'OCR extraction failed.' });
     }
   });
 
@@ -197,7 +232,8 @@ async function startServer() {
     const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
     const documentTitle = typeof req.body?.documentTitle === 'string' ? req.body.documentTitle : 'Document';
     const contextText = typeof req.body?.contextText === 'string' ? req.body.contextText.slice(0, 28000) : '';
-    const pageNumber = typeof req.body?.pageNumber === 'number' ? req.body.pageNumber : 1;
+    const rawPage = Number(req.body?.pageNumber);
+    const pageNumber = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
 
     if (!question) {
       res.status(400).json({ error: 'Please enter a question or request.' });
@@ -217,9 +253,8 @@ async function startServer() {
       res.json({
         answer: (response.text ?? '').trim() || 'No response generated.',
       });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'AI assistant request failed.';
-      res.status(500).json({ error: message });
+    } catch {
+      res.status(500).json({ error: 'AI assistant request failed.' });
     }
   });
 
@@ -245,8 +280,8 @@ async function startServer() {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
-    console.log(`SmartPDF server listening on http://localhost:${PORT}`);
+  httpServer.listen(PORT, HOST, () => {
+    console.log(`SmartPDF server listening on http://${HOST}:${PORT}`);
   });
 }
 

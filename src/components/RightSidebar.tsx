@@ -1,9 +1,25 @@
-import React, { useState } from 'react';
-import { Bookmark, BookmarkPlus, Cpu, MessageSquare, Plus, Send, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Bookmark,
+  BookmarkPlus,
+  Cpu,
+  Eye,
+  MessageSquare,
+  Plus,
+  Send,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type { LocalAICapabilities } from '../lib/localAi';
-import type { AssistantMessage, BookmarkItem, ReadingNoteItem } from '../types';
+import type {
+  AssistantMessage,
+  BookmarkItem,
+  PreprocessingDecisionRecord,
+  ReadingNoteItem,
+  SpokenContentPreferences,
+} from '../types';
 
-type RightTab = 'bookmarks' | 'notes' | 'assistant';
+type RightTab = 'bookmarks' | 'notes' | 'assistant' | 'inspector';
 
 interface RightSidebarProps {
   open: boolean;
@@ -21,6 +37,10 @@ interface RightSidebarProps {
   assistantMessages: AssistantMessage[];
   assistantLoading: boolean;
   assistantError: string | null;
+  decisions?: PreprocessingDecisionRecord[];
+  spokenContent?: SpokenContentPreferences;
+  openInspectorNonce?: number;
+  onUpdateSpokenContent?: (patch: Partial<SpokenContentPreferences>) => void;
   onAddBookmark: (title: string) => void;
   onDeleteBookmark: (id: string) => void;
   onJumpToPage: (page: number) => void;
@@ -45,6 +65,10 @@ export function RightSidebar({
   assistantMessages,
   assistantLoading,
   assistantError,
+  decisions = [],
+  spokenContent,
+  openInspectorNonce,
+  onUpdateSpokenContent,
   onAddBookmark,
   onDeleteBookmark,
   onJumpToPage,
@@ -56,6 +80,44 @@ export function RightSidebar({
   const [bookmarkTitle, setBookmarkTitle] = useState('');
   const [noteInput, setNoteInput] = useState('');
   const [assistantInput, setAssistantInput] = useState('');
+  const [inspectorFilter, setInspectorFilter] = useState<
+    'all' | 'skipped' | 'transformed' | 'heading' | 'table' | 'footnote'
+  >('all');
+  const [inspectorCurrentPageOnly, setInspectorCurrentPageOnly] = useState(false);
+
+  useEffect(() => {
+    if (openInspectorNonce && openInspectorNonce > 0) {
+      setTab('inspector');
+    }
+  }, [openInspectorNonce]);
+
+  const inspectorCounts = useMemo(() => {
+    let skipped = 0;
+    let transformed = 0;
+    let headings = 0;
+    let tables = 0;
+    let footnotes = 0;
+    for (const d of decisions) {
+      if (d.action === 'skipped') skipped++;
+      if (d.action === 'transformed') transformed++;
+      if (d.contentKind === 'heading') headings++;
+      if (d.contentKind === 'table') tables++;
+      if (d.contentKind === 'footnote') footnotes++;
+    }
+    return { skipped, transformed, headings, tables, footnotes };
+  }, [decisions]);
+
+  const filteredDecisions = useMemo(() => {
+    return decisions.filter((d) => {
+      if (inspectorCurrentPageOnly && d.pageNumber !== currentPage) return false;
+      if (inspectorFilter === 'skipped') return d.action === 'skipped';
+      if (inspectorFilter === 'transformed') return d.action === 'transformed';
+      if (inspectorFilter === 'heading') return d.contentKind === 'heading';
+      if (inspectorFilter === 'table') return d.contentKind === 'table';
+      if (inspectorFilter === 'footnote') return d.contentKind === 'footnote';
+      return true;
+    });
+  }, [decisions, inspectorFilter, inspectorCurrentPageOnly, currentPage]);
 
   if (!open) return null;
 
@@ -98,13 +160,14 @@ export function RightSidebar({
           <div
             role="tablist"
             aria-label="Workspace tools"
-            className="grid flex-1 grid-cols-3 gap-0.5 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800"
+            className="grid flex-1 grid-cols-4 gap-0.5 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800"
           >
             {(
               [
                 { id: 'bookmarks', label: `Marks (${bookmarks.length})` },
                 { id: 'notes', label: `Notes (${notes.length})` },
-                { id: 'assistant', label: 'Assistant' },
+                { id: 'assistant', label: 'AI' },
+                { id: 'inspector', label: 'Inspect' },
               ] as const
             ).map((item) => (
               <button
@@ -431,6 +494,173 @@ export function RightSidebar({
                 <Send className="h-3.5 w-3.5" />
               </button>
             </form>
+          </div>
+        )}
+
+        {/* Document Structure & Preprocessing Decision Inspector */}
+        {tab === 'inspector' && (
+          <div className="flex flex-1 flex-col overflow-hidden">
+            <div className="space-y-2 border-b border-slate-200 p-2.5 dark:border-slate-800">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  <Eye className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                  <span>Preprocessing Inspector</span>
+                </div>
+                <label className="flex cursor-pointer items-center gap-1 text-[10px] text-slate-600 dark:text-slate-400">
+                  <input
+                    type="checkbox"
+                    checked={inspectorCurrentPageOnly}
+                    onChange={(e) => setInspectorCurrentPageOnly(e.target.checked)}
+                    className="h-3 w-3 rounded accent-blue-700"
+                  />
+                  <span>Page {currentPage}</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1 text-center text-[10px]">
+                <div className="rounded bg-slate-100 px-1.5 py-1 dark:bg-slate-800">
+                  <div className="font-mono font-semibold text-slate-900 dark:text-white">
+                    {inspectorCounts.headings}
+                  </div>
+                  <div className="text-slate-500 dark:text-slate-400">Headings</div>
+                </div>
+                <div className="rounded bg-amber-50 px-1.5 py-1 dark:bg-amber-950/40">
+                  <div className="font-mono font-semibold text-amber-800 dark:text-amber-300">
+                    {inspectorCounts.skipped}
+                  </div>
+                  <div className="text-amber-700 dark:text-amber-400">Skipped</div>
+                </div>
+                <div className="rounded bg-blue-50 px-1.5 py-1 dark:bg-blue-950/40">
+                  <div className="font-mono font-semibold text-blue-800 dark:text-blue-300">
+                    {inspectorCounts.transformed}
+                  </div>
+                  <div className="text-blue-700 dark:text-blue-400">Normalized</div>
+                </div>
+              </div>
+
+              {spokenContent && onUpdateSpokenContent && (
+                <div className="flex flex-wrap gap-1 pt-0.5">
+                  {(
+                    [
+                      { key: 'includeHeadings', label: 'Headings' },
+                      { key: 'includeTables', label: 'Tables' },
+                      { key: 'includeFootnotes', label: 'Footnotes' },
+                      { key: 'includeHeadersFooters', label: 'Headers/Page#' },
+                      { key: 'mathExpressions', label: 'Math' },
+                      { key: 'abbreviations', label: 'Abbrev' },
+                    ] as const
+                  ).map((toggle) => {
+                    const active = Boolean(spokenContent[toggle.key]);
+                    return (
+                      <button
+                        key={toggle.key}
+                        type="button"
+                        onClick={() => onUpdateSpokenContent({ [toggle.key]: !active })}
+                        aria-pressed={active}
+                        className={`rounded border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-800 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-200'
+                            : 'border-slate-300 bg-white text-slate-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400'
+                        }`}
+                      >
+                        {active ? '✓ ' : ''}
+                        {toggle.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    { id: 'all', label: `All (${decisions.length})` },
+                    { id: 'skipped', label: `Skipped (${inspectorCounts.skipped})` },
+                    { id: 'transformed', label: `Normalized (${inspectorCounts.transformed})` },
+                    { id: 'heading', label: `Headings (${inspectorCounts.headings})` },
+                    { id: 'table', label: `Tables (${inspectorCounts.tables})` },
+                    { id: 'footnote', label: `Footnotes (${inspectorCounts.footnotes})` },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setInspectorFilter(f.id)}
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      inspectorFilter === f.id
+                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 space-y-2 overflow-y-auto p-2.5">
+              {filteredDecisions.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                  No matching preprocessing decisions on this view.
+                </div>
+              ) : (
+                filteredDecisions.slice(0, 120).map((item) => (
+                  <div
+                    key={item.id}
+                    data-testid="preprocessing-decision-item"
+                    className="rounded-lg border border-slate-200 bg-white p-2 text-[11px] dark:border-slate-800 dark:bg-slate-900/70"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onJumpToPage(item.pageNumber);
+                          onCloseMobile();
+                        }}
+                        className="font-mono text-[10px] font-semibold text-blue-700 hover:underline dark:text-blue-400"
+                      >
+                        P.{item.pageNumber}
+                        {typeof item.columnIndex === 'number' ? ` · Col ${item.columnIndex + 1}` : ''}
+                      </button>
+                      <div className="flex items-center gap-1">
+                        <span className="rounded bg-slate-100 px-1 py-0.5 text-[9px] font-medium uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                          {item.contentKind}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[9px] font-semibold ${
+                            item.action === 'skipped'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                              : item.action === 'transformed'
+                                ? 'bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300'
+                                : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                          }`}
+                        >
+                          {item.action}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="mt-1 text-[10px] text-slate-500 dark:text-slate-400">
+                      {item.reason}
+                    </div>
+                    <div className="mt-1 rounded bg-slate-50 px-1.5 py-1 text-slate-800 dark:bg-slate-800/80 dark:text-slate-200">
+                      <span className="font-semibold text-slate-500 dark:text-slate-400">Orig: </span>
+                      <span>{item.originalText}</span>
+                    </div>
+                    {item.spokenText !== null && item.spokenText !== item.originalText && (
+                      <div className="mt-1 rounded bg-blue-50/70 px-1.5 py-1 text-slate-800 dark:bg-blue-950/40 dark:text-slate-200">
+                        <span className="font-semibold text-blue-700 dark:text-blue-300">Spoken: </span>
+                        <span>{item.spokenText}</span>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+              {filteredDecisions.length > 120 && (
+                <div className="py-1 text-center text-[10px] text-slate-500 dark:text-slate-400">
+                  Showing first 120 of {filteredDecisions.length} entries (enable Page {currentPage} filter to narrow).
+                </div>
+              )}
+            </div>
           </div>
         )}
       </aside>

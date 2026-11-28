@@ -2,9 +2,11 @@ import type {
   ChapterItem,
   NormalizedRect,
   PageTextModel,
+  ParagraphContentKind,
   ParagraphItem,
   RawTextSpan,
   SentenceItem,
+  SkipReason,
   SourceSpanSlice,
   TextPositionSegment,
   WordBox,
@@ -29,6 +31,9 @@ interface TextLine {
   xRight: number;
   fontSize: number;
   column: number;
+  /** Individual cell strings detected when wide horizontal column gaps separate spans on this line. */
+  cells?: string[];
+  cellXStarts?: number[];
 }
 
 const ABBREVIATIONS = new Set([
@@ -43,18 +48,37 @@ const ABBREVIATIONS = new Set([
   'etc',
   'eg',
   'ie',
+  'al',
+  'cf',
+  'resp',
   'fig',
+  'figs',
+  'eq',
+  'eqs',
+  'tab',
+  'thm',
+  'def',
+  'lem',
+  'cor',
+  'prop',
+  'alg',
+  'ref',
+  'refs',
   'no',
   'vol',
   'pp',
   'ch',
+  'chap',
   'sec',
+  'sect',
   'inc',
   'ltd',
   'st',
   'dept',
   'est',
   'approx',
+  'eds',
+  'ed',
   'jan',
   'feb',
   'mar',
@@ -209,19 +233,23 @@ function buildSourceSpansFromChars(chars: readonly PositionedChar[]): SourceSpan
   return slices;
 }
 
+interface SpanZoneBucket {
+  columnIndex: number;
+  spans: RawTextSpan[];
+}
+
 /**
- * Detect multi-column layouts (2-column, 3-column, or asymmetric sidebar layouts) by finding
- * vertical whitespace gutters that cleanly separate columns in the main body band.
+ * Partition spans into ordered layout zones (full-width banners/abstracts vs multi-column
+ * vertical columns vs bottom margin blocks) so academic reading order stays faithful across
+ * mixed single-column + multi-column pages.
  */
-function assignColumns(
+function partitionSpansIntoOrderedBuckets(
   spans: RawTextSpan[],
   pageWidth: number,
   pageHeight: number
-): Map<RawTextSpan, number> {
-  const columnMap = new Map<RawTextSpan, number>();
+): SpanZoneBucket[] {
   if (spans.length < 10 || pageWidth <= 0 || pageHeight <= 0) {
-    for (const s of spans) columnMap.set(s, 0);
-    return columnMap;
+    return [{ columnIndex: 0, spans: [...spans] }];
   }
 
   const BINS = 50;
@@ -230,14 +258,13 @@ function assignColumns(
     const midY = s.y + s.height / 2;
     return (
       s.width < pageWidth * 0.45 &&
-      midY >= pageHeight * 0.08 &&
-      midY <= pageHeight * 0.92
+      midY >= pageHeight * 0.075 &&
+      midY <= pageHeight * 0.925
     );
   });
 
   if (bodySpans.length < 10) {
-    for (const s of spans) columnMap.set(s, 0);
-    return columnMap;
+    return [{ columnIndex: 0, spans: [...spans] }];
   }
 
   for (const s of bodySpans) {
@@ -248,14 +275,20 @@ function assignColumns(
     }
   }
 
-  // Find interior empty/near-empty gutter runs (>= 2 bins wide, inside 18%..82% of page width)
+  // Find interior empty/near-empty gutter runs (>= 2 bins wide, inside 18%..82% of page width),
+  // allowing low-density valleys (< 15% of body spans & <= 25% of peak bin) such as a centered table column.
   const minBin = Math.floor(BINS * 0.18);
   const maxBin = Math.ceil(BINS * 0.82);
+  const peakBin = Math.max(1, ...binOccupied.slice(minBin, maxBin + 1));
+  const maxGutterBinLoad = Math.min(
+    Math.max(1, Math.floor(bodySpans.length * 0.12)),
+    Math.floor(peakBin * 0.3)
+  );
   const gutterCenters: number[] = [];
   let runStart = -1;
 
   for (let b = minBin; b <= maxBin; b++) {
-    if (binOccupied[b] === 0) {
+    if (binOccupied[b] <= maxGutterBinLoad) {
       if (runStart === -1) runStart = b;
     } else {
       if (runStart !== -1 && b - runStart >= 2) {
@@ -269,48 +302,183 @@ function assignColumns(
   }
 
   if (gutterCenters.length === 0) {
-    for (const s of spans) columnMap.set(s, 0);
-    return columnMap;
+    return [{ columnIndex: 0, spans: [...spans] }];
   }
 
-  // Validate each candidate gutter separates >= 4 spans on each side with <= 8% wide crossings
   const validGutters: number[] = [];
+  const mainBodySpans = spans.filter((s) => {
+    const midY = s.y + s.height / 2;
+    return midY >= pageHeight * 0.075 && midY <= pageHeight * 0.925;
+  });
   for (const gX of gutterCenters) {
     const tol = pageWidth * 0.02;
     let left = 0;
     let right = 0;
     let crossing = 0;
-    for (const s of spans) {
+    for (const s of mainBodySpans) {
       if (s.x + s.width <= gX + tol) left++;
       else if (s.x >= gX - tol) right++;
       else if (s.width > pageWidth * 0.22) crossing++;
     }
-    if (left >= 4 && right >= 4 && crossing <= Math.max(2, Math.floor((left + right) * 0.08))) {
+    if (left >= 4 && right >= 4 && crossing <= Math.max(4, Math.floor((left + right) * 0.45))) {
       validGutters.push(gX);
     }
   }
 
   if (validGutters.length === 0) {
-    for (const s of spans) columnMap.set(s, 0);
-    return columnMap;
+    return [{ columnIndex: 0, spans: [...spans] }];
   }
 
-  const numCols = validGutters.length + 1;
-  for (const s of spans) {
-    const crossesGutter = validGutters.some((gX) => s.x < gX - pageWidth * 0.02 && s.x + s.width > gX + pageWidth * 0.02);
-    if (crossesGutter && s.width > pageWidth * 0.25) {
-      columnMap.set(s, s.y < pageHeight * 0.25 ? -1 : numCols);
+  const getColIdx = (s: RawTextSpan): number => {
+    const center = s.x + s.width / 2;
+    let col = 0;
+    while (col < validGutters.length && center >= validGutters[col]) {
+      col++;
+    }
+    return col;
+  };
+
+  const crossesGutter = (s: RawTextSpan): boolean =>
+    validGutters.some((gX) => s.x < gX - pageWidth * 0.02 && s.x + s.width > gX + pageWidth * 0.02);
+
+  // Cluster spans into horizontal rows first so a wide single span or middle-bridging table row
+  // stays intact instead of being torn apart across separate columns.
+  const sorted = [...spans].sort((a, b) => a.y - b.y || a.x - b.x);
+  const topMarginSpans: RawTextSpan[] = [];
+  const bottomMarginSpans: RawTextSpan[] = [];
+  const mainSpans: RawTextSpan[] = [];
+
+  for (const s of sorted) {
+    const midY = s.y + s.height / 2;
+    if (midY < pageHeight * 0.075) topMarginSpans.push(s);
+    else if (midY > pageHeight * 0.925) bottomMarginSpans.push(s);
+    else mainSpans.push(s);
+  }
+
+  const visualRows: RawTextSpan[][] = [];
+  for (const s of mainSpans) {
+    const lastRow = visualRows[visualRows.length - 1];
+    if (!lastRow) {
+      visualRows.push([s]);
       continue;
     }
-    const center = s.x + s.width / 2;
-    let colIdx = 0;
-    while (colIdx < validGutters.length && center >= validGutters[colIdx]) {
-      colIdx++;
+    const ref = lastRow[0];
+    const tol = Math.max(4, Math.max(ref.height, s.height) * 0.5);
+    if (Math.abs(s.y + s.height / 2 - (ref.y + ref.height / 2)) <= tol) {
+      lastRow.push(s);
+    } else {
+      visualRows.push([s]);
     }
-    columnMap.set(s, colIdx);
   }
 
-  return columnMap;
+  const isRowWide = (row: RawTextSpan[]): boolean => {
+    if (row.some((s) => crossesGutter(s) && s.width > pageWidth * 0.35)) {
+      return true;
+    }
+    // On a 2-column page, a full-width multi-column table row bridges the single central gutter
+    if (validGutters.length === 1 && row.length >= 3) {
+      const gX = validGutters[0];
+      const minX = Math.min(...row.map((s) => s.x));
+      const maxX = Math.max(...row.map((s) => s.x + s.width));
+      const bridgesGutter = row.some(
+        (s) => s.x <= gX + pageWidth * 0.02 && s.x + s.width >= gX - pageWidth * 0.03
+      );
+      if (maxX - minX > pageWidth * 0.5 && bridgesGutter) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  let firstPairedY = Infinity;
+  for (const row of visualRows) {
+    if (isRowWide(row)) continue;
+    const hasCol0 = row.some((s) => !crossesGutter(s) && getColIdx(s) === 0);
+    const hasColRight = row.some((s) => !crossesGutter(s) && getColIdx(s) >= 1);
+    if (hasCol0 && hasColRight) {
+      firstPairedY = Math.min(...row.map((s) => s.y)) - 4;
+      break;
+    }
+  }
+  if (!Number.isFinite(firstPairedY)) {
+    const leftYs: number[] = [];
+    const rightYs: number[] = [];
+    for (const row of visualRows) {
+      if (isRowWide(row)) continue;
+      for (const s of row) {
+        if (crossesGutter(s)) continue;
+        if (getColIdx(s) === 0) leftYs.push(s.y);
+        else rightYs.push(s.y);
+      }
+    }
+    for (const ly of leftYs) {
+      if (rightYs.some((ry) => Math.abs(ry - ly) <= pageHeight * 0.06)) {
+        firstPairedY = ly - 4;
+        break;
+      }
+    }
+  }
+
+  // Group visualRows into alternating wide bands vs columnar bands
+  const buckets: SpanZoneBucket[] = [];
+  if (topMarginSpans.length > 0) {
+    buckets.push({ columnIndex: 0, spans: topMarginSpans });
+  }
+
+  let prePairedWide: RawTextSpan[] = [];
+  let activeColumns: Map<number, RawTextSpan[]> = new Map();
+  let activeWide: RawTextSpan[] = [];
+
+  const flushColumns = () => {
+    if (activeColumns.size === 0) return;
+    const cols = [...activeColumns.keys()].sort((a, b) => a - b);
+    for (const c of cols) {
+      buckets.push({ columnIndex: c, spans: activeColumns.get(c)! });
+    }
+    activeColumns = new Map();
+  };
+
+  const flushWide = () => {
+    if (activeWide.length === 0) return;
+    buckets.push({ columnIndex: 0, spans: activeWide });
+    activeWide = [];
+  };
+
+  for (const row of visualRows) {
+    const rowTopY = Math.min(...row.map((s) => s.y));
+    if (rowTopY < firstPairedY) {
+      prePairedWide.push(...row);
+      continue;
+    }
+    if (prePairedWide.length > 0) {
+      buckets.push({ columnIndex: 0, spans: prePairedWide });
+      prePairedWide = [];
+    }
+    if (isRowWide(row)) {
+      flushColumns();
+      activeWide.push(...row);
+    } else {
+      flushWide();
+      for (const s of row) {
+        const col = getColIdx(s);
+        const arr = activeColumns.get(col) ?? [];
+        arr.push(s);
+        activeColumns.set(col, arr);
+      }
+    }
+  }
+
+  if (prePairedWide.length > 0) {
+    buckets.push({ columnIndex: 0, spans: prePairedWide });
+  }
+  flushWide();
+  flushColumns();
+
+  if (bottomMarginSpans.length > 0) {
+    buckets.push({ columnIndex: 0, spans: bottomMarginSpans });
+  }
+
+  return buckets;
 }
 
 function buildLinesFromSpans(
@@ -323,20 +491,12 @@ function buildLinesFromSpans(
     return [];
   }
 
-  const colMap = assignColumns(cleanSpans, pageWidth, pageHeight);
-  const buckets = new Map<number, RawTextSpan[]>();
-  for (const s of cleanSpans) {
-    const col = colMap.get(s) ?? 0;
-    const arr = buckets.get(col) ?? [];
-    arr.push(s);
-    buckets.set(col, arr);
-  }
-
-  const orderedCols = [...buckets.keys()].sort((a, b) => a - b);
+  const zoneBuckets = partitionSpansIntoOrderedBuckets(cleanSpans, pageWidth, pageHeight);
   const allLines: TextLine[] = [];
 
-  for (const col of orderedCols) {
-    const colSpans = buckets.get(col)!;
+  for (const bucket of zoneBuckets) {
+    const col = bucket.columnIndex;
+    const colSpans = [...bucket.spans];
     // Sort top-to-bottom first, then horizontal reading order
     colSpans.sort((a, b) => {
       const yDiff = a.y - b.y;
@@ -379,6 +539,10 @@ function buildLinesFromSpans(
       let xRight = -Infinity;
       let weightedFontSum = 0;
       let weightTotal = 0;
+      const cells: string[] = [];
+      const cellXStarts: number[] = [];
+      let currentCellText = '';
+      let currentCellX = group[0]?.x ?? 0;
 
       for (let i = 0; i < group.length; i++) {
         const span = group[i];
@@ -415,6 +579,13 @@ function buildLinesFromSpans(
             1.5,
             Math.min(span.fontSize * 0.28, Math.max(span.fontSize * 0.14, avgCharW * 0.42))
           );
+          const tableGapThreshold = Math.max(14, span.fontSize * 1.45);
+          if (gap >= tableGapThreshold && currentCellText.trim().length > 0) {
+            cells.push(currentCellText.trim());
+            cellXStarts.push(currentCellX);
+            currentCellText = '';
+            currentCellX = span.x;
+          }
           const needsSpace =
             !lineText.endsWith(' ') && !spanStr.startsWith(' ') && gap > spaceThreshold;
           if (needsSpace) {
@@ -426,6 +597,9 @@ function buildLinesFromSpans(
               h: clamp01(span.height / pageHeight),
             };
             lineText += ' ';
+            if (currentCellText.length > 0 && !currentCellText.endsWith(' ')) {
+              currentCellText += ' ';
+            }
             chars.push({ char: ' ', rect: spaceRect });
           }
         }
@@ -443,6 +617,7 @@ function buildLinesFromSpans(
             h: clamp01(span.height / pageHeight),
           };
           lineText += ch;
+          currentCellText += ch;
           chars.push({
             char: ch,
             rect,
@@ -451,6 +626,11 @@ function buildLinesFromSpans(
             sourceEnd: srcRange.end,
           });
         }
+      }
+
+      if (currentCellText.trim().length > 0) {
+        cells.push(currentCellText.trim());
+        cellXStarts.push(currentCellX);
       }
 
       if (lineText.trim().length === 0) continue;
@@ -465,6 +645,7 @@ function buildLinesFromSpans(
         xRight,
         fontSize: weightTotal > 0 ? weightedFontSum / weightTotal : group[0].fontSize,
         column: col,
+        ...(cells.length >= 2 ? { cells, cellXStarts } : {}),
       });
     }
   }
@@ -558,8 +739,14 @@ export function splitSentenceRanges(text: string): Array<{ start: number; end: n
       const token = rawToken.replace(/\./g, '').toLowerCase();
       const isDottedInitialism = /^(?:[A-Za-z]\.)+[A-Za-z]$/.test(rawToken);
       const nextWordChar = text.slice(i + 1).trimStart()[0] ?? '';
+      const prefixBeforeDot = text.slice(start, i).trim();
+      const isLeadingNumberedHeading =
+        /^(?:\d+(?:\.\d+)*|[IVXLCDM]{1,5})$/.test(prefixBeforeDot) && nextWordChar.length > 0;
+      const isEtAl = token === 'al' && /\bet\s+$/i.test(text.slice(start, wStart + 1));
       if (
-        ABBREVIATIONS.has(token) ||
+        isLeadingNumberedHeading ||
+        isEtAl ||
+        (token !== 'al' && ABBREVIATIONS.has(token)) ||
         (token.length === 1 && /[A-Z]/.test(text[i - 1] ?? '')) ||
         (isDottedInitialism && /^[a-z]/.test(nextWordChar))
       ) {
@@ -912,6 +1099,66 @@ export function buildSpansFromPdfTextContent(
   return spans;
 }
 
+function classifyHeading(
+  trimmed: string,
+  avgFontSize: number,
+  medianFontSize: number,
+  lineCount: number
+): { isHeading: boolean; headingLevel?: number } {
+  if (!trimmed || trimmed.length > 130) {
+    return { isHeading: false };
+  }
+  const hasSentencePunctEnd = /[.!?]["')\]”’]?$/.test(trimmed);
+
+  // Explicit structural chapters / numbered academic headings
+  if (/^(?:Chapter|Part|Appendix)\s+(?:\d+|[IVXLCDM]+|[A-Z])\b/i.test(trimmed) && lineCount <= 2) {
+    return { isHeading: true, headingLevel: 1 };
+  }
+  const numSectionMatch = /^(\d+(?:\.\d+){0,3})\.?\s+[A-Z]/.exec(trimmed);
+  if (
+    numSectionMatch &&
+    !hasSentencePunctEnd &&
+    trimmed.length <= 100 &&
+    trimmed.split(/\s+/).length <= 14 &&
+    avgFontSize >= medianFontSize * 0.96
+  ) {
+    const depth = Math.min(3, numSectionMatch[1].split('.').length);
+    return { isHeading: true, headingLevel: depth };
+  }
+  if (/^[IVXLCDM]{1,6}\.\s+[A-Z]/.test(trimmed) && !hasSentencePunctEnd && trimmed.length <= 95 && lineCount <= 2) {
+    return { isHeading: true, headingLevel: 1 };
+  }
+  if (
+    /^(?:Abstract|Introduction|Background|Related Work|Literature Review|Methodology|Methods|Materials and Methods|Experiments|Experimental Setup|Evaluation|Results|Discussion|Conclusion|Conclusions|Future Work|Acknowledgments|Acknowledgements|References|Bibliography)$/i.test(
+      trimmed.replace(/:$/, '')
+    ) &&
+    lineCount === 1
+  ) {
+    return { isHeading: true, headingLevel: 1 };
+  }
+
+  // Font-enlarged heading detection
+  if (avgFontSize >= medianFontSize * 1.15 && (lineCount <= 3 || !hasSentencePunctEnd)) {
+    const level = avgFontSize >= medianFontSize * 1.35 ? 1 : 2;
+    return { isHeading: true, headingLevel: level };
+  }
+
+  // Slightly emphasized all-caps section header line
+  const letters = trimmed.replace(/[^A-Za-z]/g, '');
+  if (
+    lineCount === 1 &&
+    letters.length >= 6 &&
+    letters.length <= 60 &&
+    letters === letters.toUpperCase() &&
+    !hasSentencePunctEnd &&
+    avgFontSize >= medianFontSize * 0.98
+  ) {
+    return { isHeading: true, headingLevel: 2 };
+  }
+
+  return { isHeading: false };
+}
+
 /**
  * Pure extraction from viewport-space PDF.js spans into ordered paragraphs,
  * sentences, exact normalized highlight rectangles, and word boxes.
@@ -948,7 +1195,7 @@ export function extractPageStructure(
     }
   }
 
-  // Group lines into paragraphs
+  // Group lines into paragraphs while isolating headings, tabular blocks, lists, and footnotes
   const paragraphLines: TextLine[][] = [];
   for (const line of lines) {
     const currentPara = paragraphLines[paragraphLines.length - 1];
@@ -963,23 +1210,31 @@ export function extractPageStructure(
     const fontDelta = Math.abs(line.fontSize - prevLine.fontSize);
     const columnChanged = line.column !== prevLine.column;
 
-    const prevIsHeading = prevLine.fontSize >= medianFontSize * 1.18 && prevLine.text.length < 110;
-    const currIsHeading = line.fontSize >= medianFontSize * 1.18 && line.text.length < 110;
+    const prevIsHeading = prevLine.fontSize >= medianFontSize * 1.15 && prevLine.text.length < 110;
+    const currIsHeading = line.fontSize >= medianFontSize * 1.15 && line.text.length < 110;
+    const prevTabular = Boolean(prevLine.cells && prevLine.cells.length >= 2);
+    const currTabular = Boolean(line.cells && line.cells.length >= 2);
     const largeVerticalGap = verticalGap > avgHeight * 0.95;
-    const significantFontShift = fontDelta > Math.max(1.8, medianFontSize * 0.16);
+    const significantFontShift = fontDelta > Math.max(1.6, medianFontSize * 0.14);
     const strongIndentStart =
       line.xLeft - prevLine.xLeft > avgHeight * 1.1 &&
       /[.!?]["')\]”’]?$/.test(prevLine.text.trim());
     const bulletStart = /^([•▪◦●■◆▶➤\-–—*]|\d+[.)])\s+/.test(line.text.trim());
+    const currIsFootnoteStart =
+      line.yTop >= pageHeight * 0.65 &&
+      line.fontSize <= medianFontSize * 0.92 &&
+      /^(?:\[\d{1,3}\]|\^\d{1,3}|[*†‡§]\s*|\d{1,2}\s+[A-Z"'(])/.test(line.text.trim());
 
     if (
       columnChanged ||
       largeVerticalGap ||
       significantFontShift ||
+      prevTabular !== currTabular ||
       (prevIsHeading && !currIsHeading) ||
       (!prevIsHeading && currIsHeading) ||
       strongIndentStart ||
-      bulletStart
+      bulletStart ||
+      currIsFootnoteStart
     ) {
       paragraphLines.push([line]);
     } else {
@@ -994,6 +1249,7 @@ export function extractPageStructure(
   for (const pLines of paragraphLines) {
     let paraText = '';
     const paraChars: PositionedChar[] = [];
+    const lineCharSpans: Array<{ start: number; end: number; line: TextLine }> = [];
     let fontWeighted = 0;
     let totalChars = 0;
 
@@ -1023,6 +1279,7 @@ export function extractPageStructure(
         }
       }
 
+      const lineStart = paraText.length;
       for (let ci = 0; ci < line.chars.length; ci++) {
         const entry = line.chars[ci];
         if (entry.char === '\u00AD' && ci < line.chars.length - 1) continue;
@@ -1030,6 +1287,7 @@ export function extractPageStructure(
         paraText += entry.char;
         paraChars.push(entry);
       }
+      lineCharSpans.push({ start: lineStart, end: paraText.length, line });
     }
 
     // Strip any trailing leftover soft hyphen
@@ -1049,11 +1307,75 @@ export function extractPageStructure(
     const paraIndex = paragraphs.length;
     const paragraphId = `p${pageNumber}-para-${paraIndex}`;
     const avgFontSize = totalChars > 0 ? fontWeighted / totalChars : medianFontSize;
-    const isHeading =
-      (avgFontSize >= medianFontSize * 1.18 && trimmed.length <= 130) ||
-      (/^Chapter\s+\d+/i.test(trimmed) && trimmed.length <= 100);
+    const colIndex = pLines[0]?.column ?? 0;
 
-    const sentenceRanges = splitSentenceRanges(trimmed);
+    // Table detection: consecutive multi-cell coordinate rows
+    const multiCellRows = pLines.filter((l) => l.cells && l.cells.length >= 2);
+    const isTabularBlock =
+      (pLines.length >= 2 && multiCellRows.length / pLines.length >= 0.7) ||
+      pLines.every((l) => /\t/.test(l.text) || (l.text.match(/\|/g)?.length ?? 0) >= 2);
+
+    const headingInfo = isTabularBlock
+      ? { isHeading: false }
+      : classifyHeading(trimmed, avgFontSize, medianFontSize, pLines.length);
+    const isHeading = headingInfo.isHeading;
+
+    const minParaYFrac = pageHeight > 0 ? Math.min(...pLines.map((l) => l.yTop / pageHeight)) : 0;
+    const isFootnote =
+      !isHeading &&
+      !isTabularBlock &&
+      minParaYFrac >= 0.65 &&
+      ((avgFontSize <= medianFontSize * 0.90 && trimmed.length >= 8) ||
+        (/^(?:\[\d{1,3}\]|\^\d{1,3}|[*†‡§]\s+|(?:Note|Footnote)\s*\d*:|\d{1,2}\s+[A-Z"'(])/.test(
+          trimmed
+        ) &&
+          avgFontSize <= medianFontSize * 0.96));
+
+    const isList =
+      !isHeading &&
+      !isTabularBlock &&
+      !isFootnote &&
+      /^([•▪◦●■◆▶➤*-]|\(\d+\)|\d+[.)])\s+/.test(trimmed);
+    const isCode =
+      !isHeading &&
+      !isTabularBlock &&
+      !isFootnote &&
+      /(?:\b(?:def|class|function|const|let|var|import|return)\b|===|!==|=>|\{[^}]+\})/.test(
+        trimmed
+      );
+
+    let tableHeaders: string[] | undefined;
+    if (isTabularBlock && multiCellRows.length >= 2 && multiCellRows[0].cells) {
+      const hdrCells = multiCellRows[0].cells;
+      const numericCells = hdrCells.filter((c) => /^[-+]?\d+(?:[.,]\d+)?%?$/.test(c.trim())).length;
+      if (hdrCells.length >= 2 && numericCells === 0) {
+        tableHeaders = hdrCells;
+      }
+    }
+
+    const contentKind: ParagraphContentKind = isHeading
+      ? 'heading'
+      : isTabularBlock
+        ? 'table'
+        : isFootnote
+          ? 'footnote'
+          : isList
+            ? 'list'
+            : isCode
+              ? 'code'
+              : 'body';
+
+    // Tabular blocks emit one SentenceItem per row so header:value speaking & highlighting match exact rows
+    const sentenceRanges = isTabularBlock
+      ? lineCharSpans
+          .map((ls) => ({
+            start: Math.max(0, ls.start - leadingTrim),
+            end: Math.min(trimmed.length, ls.end - leadingTrim),
+            cells: ls.line.cells,
+          }))
+          .filter((r) => r.end > r.start)
+      : splitSentenceRanges(trimmed).map((r) => ({ ...r, cells: undefined as string[] | undefined }));
+
     const paraSentences: SentenceItem[] = [];
 
     for (let si = 0; si < sentenceRanges.length; si++) {
@@ -1071,6 +1393,8 @@ export function extractPageStructure(
       const words = buildWordsForSentence(sentenceText, sentenceChars);
       const sourceSpans = buildSourceSpansFromChars(sentenceChars);
       const positionMap = buildPositionMapFromChars(sentenceText, sentenceChars);
+      const isDataTableRow =
+        isTabularBlock && Boolean(tableHeaders) && si > 0 && Boolean(range.cells?.length);
 
       const sentenceItem: SentenceItem = {
         id: `${paragraphId}-s-${paraSentences.length}`,
@@ -1083,6 +1407,12 @@ export function extractPageStructure(
         words,
         pageCharStart: pageRawCursor + sStart,
         pageCharEnd: pageRawCursor + sEnd,
+        contentKind,
+        columnIndex: colIndex,
+        ...(isFootnote ? { isFootnote: true } : {}),
+        ...(isTabularBlock ? { isTableRow: true } : {}),
+        ...(isDataTableRow && tableHeaders ? { tableHeaders } : {}),
+        ...(isDataTableRow && range.cells ? { tableCells: range.cells } : {}),
         ...(positionMap.length > 0 ? { positionMap } : {}),
         ...(sourceSpans.length > 0 ? { sourceSpans } : {}),
       };
@@ -1103,6 +1433,12 @@ export function extractPageStructure(
       fontSize: avgFontSize,
       rects: mergeRectsByLine(cleanChars.map((c) => c.rect)),
       sentences: paraSentences,
+      contentKind,
+      columnIndex: colIndex,
+      ...(headingInfo.headingLevel ? { headingLevel: headingInfo.headingLevel } : {}),
+      ...(isFootnote ? { isFootnote: true } : {}),
+      ...(isTabularBlock ? { isTable: true } : {}),
+      ...(tableHeaders ? { tableHeaders } : {}),
     });
   }
 
@@ -1253,10 +1589,11 @@ export function splitIntoSpeechChunks(
 
 function isStandalonePageNumberText(text: string): boolean {
   const clean = text.trim();
-  if (!clean || clean.length > 28) return false;
+  if (!clean || clean.length > 36) return false;
   return (
     /^(?:page\s+)?\d{1,4}(?:\s*(?:of|\/)\s*\d{1,4})?$/i.test(clean) ||
-    /^[-–—|]\s*\d{1,4}\s*[-–—|]$/i.test(clean) ||
+    /^[-–—|[\]()]\s*\d{1,4}\s*[-–—|[\]()]$/.test(clean) ||
+    /^(?:\d{1,4}\s*\|\s*[^|]{1,30}|[^|]{1,30}\s*\|\s*\d{1,4})$/.test(clean) ||
     /^p\.?\s*\d{1,4}$/i.test(clean) ||
     /^[ivxlcdm]{1,6}$/i.test(clean)
   );
@@ -1264,8 +1601,8 @@ function isStandalonePageNumberText(text: string): boolean {
 
 /**
  * Identify running headers, footers, and standalone margin page numbers across extracted pages.
- * Marks matching paragraphs and sentences with `isHeaderFooter: true` so continuous reading
- * flows naturally without interrupting sentences with "Page 4" or repeated journal headers.
+ * Marks matching paragraphs and sentences with `isHeaderFooter: true` and explicit `skipReason`
+ * while preserving the unaltered original extracted text.
  */
 export function markHeadersAndFooters(pages: PageTextModel[]): void {
   if (pages.length === 0) return;
@@ -1286,17 +1623,17 @@ export function markHeadersAndFooters(pages: PageTextModel[]): void {
     const seenBottomOnPage = new Set<string>();
 
     for (const para of page.paragraphs) {
-      if (para.isOcr || para.text.length > 100 || para.rects.length === 0) continue;
+      if (para.isOcr || para.isFootnote || para.text.length > 110 || para.rects.length === 0) continue;
       const minY = Math.min(...para.rects.map((r) => r.y));
       const maxY = Math.max(...para.rects.map((r) => r.y + r.h));
 
-      if (maxY <= 0.11) {
+      if (maxY <= 0.12) {
         const key = normalizeMarginKey(para.text);
         if (key && !seenTopOnPage.has(key)) {
           seenTopOnPage.add(key);
           topMarginCounts.set(key, (topMarginCounts.get(key) ?? 0) + 1);
         }
-      } else if (minY >= 0.89) {
+      } else if (minY >= 0.88) {
         const key = normalizeMarginKey(para.text);
         if (key && !seenBottomOnPage.has(key)) {
           seenBottomOnPage.add(key);
@@ -1312,29 +1649,39 @@ export function markHeadersAndFooters(pages: PageTextModel[]): void {
       if (para.rects.length === 0) return true;
       const minY = Math.min(...para.rects.map((r) => r.y));
       const maxY = Math.max(...para.rects.map((r) => r.y + r.h));
-      return maxY > 0.11 && minY < 0.89;
+      return maxY > 0.12 && minY < 0.88;
     });
     if (!nonMarginExists || page.paragraphs.length <= 1) continue;
 
     for (const para of page.paragraphs) {
-      if (para.isOcr || para.text.length > 100 || para.rects.length === 0) continue;
+      if (para.isOcr || para.isFootnote || para.text.length > 110 || para.rects.length === 0) continue;
       const minY = Math.min(...para.rects.map((r) => r.y));
       const maxY = Math.max(...para.rects.map((r) => r.y + r.h));
-      const inTopMargin = maxY <= 0.11;
-      const inBottomMargin = minY >= 0.89;
+      const inTopMargin = maxY <= 0.12;
+      const inBottomMargin = minY >= 0.88;
       if (!inTopMargin && !inBottomMargin) continue;
 
       const key = normalizeMarginKey(para.text);
       const repeatedHeader =
-        pages.length >= 3 && inTopMargin && (topMarginCounts.get(key) ?? 0) >= 2;
+        pages.length >= 2 && inTopMargin && (topMarginCounts.get(key) ?? 0) >= 2;
       const repeatedFooter =
-        pages.length >= 3 && inBottomMargin && (bottomMarginCounts.get(key) ?? 0) >= 2;
+        pages.length >= 2 && inBottomMargin && (bottomMarginCounts.get(key) ?? 0) >= 2;
       const pageNum = isStandalonePageNumberText(para.text);
 
       if (pageNum || repeatedHeader || repeatedFooter) {
+        const reason: SkipReason = pageNum
+          ? 'page_number'
+          : inTopMargin
+            ? 'running_header'
+            : 'running_footer';
         para.isHeaderFooter = true;
+        para.isHeading = false;
+        para.contentKind = 'header_footer';
+        para.skipReason = reason;
         for (const s of para.sentences) {
           s.isHeaderFooter = true;
+          s.contentKind = 'header_footer';
+          s.skipReason = reason;
         }
       }
     }
@@ -1348,12 +1695,18 @@ export function detectChaptersFromPages(pages: PageTextModel[]): ChapterItem[] {
   const chapters: ChapterItem[] = [];
   for (const page of pages) {
     for (const para of page.paragraphs) {
-      if (para.isHeading && !para.isHeaderFooter && para.text.length >= 3 && para.text.length <= 120) {
+      if (
+        para.isHeading &&
+        !para.isHeaderFooter &&
+        !para.isFootnote &&
+        para.text.length >= 3 &&
+        para.text.length <= 130
+      ) {
         chapters.push({
           id: `ch-${page.pageNumber}-${para.paragraphIndex}`,
           title: para.text,
           pageNumber: page.pageNumber,
-          level: para.paragraphIndex === 0 ? 0 : 1,
+          level: Math.max(0, (para.headingLevel ?? (para.paragraphIndex === 0 ? 1 : 2)) - 1),
           paragraphId: para.id,
         });
       }

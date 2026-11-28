@@ -1,0 +1,7 @@
+# Minimal CPU-only runtime dependencies for offline Piper TTS & FastAPI (Python 3.11)
+piper-tts==1.8.0
+onnxruntime==1.32.0
+pathvalidate==3.3.1
+fastapi==0.165.0
+uvicorn==0.54.0
+httpx==0.29.0

@@ -47,6 +47,17 @@ export interface WordBox {
   sourceSpans?: SourceSpanSlice[];
 }
 
+export type ParagraphContentKind =
+  | 'heading'
+  | 'body'
+  | 'table'
+  | 'footnote'
+  | 'header_footer'
+  | 'list'
+  | 'code';
+
+export type SkipReason = 'page_number' | 'running_header' | 'running_footer';
+
 export interface SentenceItem {
   id: string;
   pageNumber: number;
@@ -62,7 +73,14 @@ export interface SentenceItem {
   /** Character start/end offsets inside PageTextModel.rawText */
   pageCharStart?: number;
   pageCharEnd?: number;
+  contentKind?: ParagraphContentKind;
   isHeaderFooter?: boolean;
+  isFootnote?: boolean;
+  isTableRow?: boolean;
+  tableHeaders?: string[];
+  tableCells?: string[];
+  columnIndex?: number;
+  skipReason?: SkipReason;
   isOcr?: boolean;
 }
 
@@ -75,7 +93,14 @@ export interface ParagraphItem {
   fontSize: number;
   rects: NormalizedRect[];
   sentences: SentenceItem[];
+  contentKind?: ParagraphContentKind;
+  headingLevel?: number;
   isHeaderFooter?: boolean;
+  isFootnote?: boolean;
+  isTable?: boolean;
+  tableHeaders?: string[];
+  columnIndex?: number;
+  skipReason?: SkipReason;
   isOcr?: boolean;
 }
 
@@ -135,13 +160,23 @@ export interface ReadingQueueEntry {
   estimatedSecondsAt1x: number;
   cumulativeStartSecondsAt1x: number;
   chapterId?: string;
+  isHeading?: boolean;
+  contentKind?: ParagraphContentKind;
+  preprocessContext?: {
+    isHeading?: boolean;
+    isListItem?: boolean;
+    isTableRow?: boolean;
+    isCodeBlock?: boolean;
+    tableHeaders?: string[];
+    tableCells?: string[];
+  };
 }
 
 export type ReadingMode = 'document' | 'page' | 'chapter' | 'selection';
 
 export type PlaybackStatus = 'idle' | 'loading' | 'playing' | 'paused';
 
-export type TTSProviderId = 'browser' | 'gemini';
+export type TTSProviderId = 'browser' | 'piper' | 'gemini';
 
 export type VoiceGender = 'all' | 'female' | 'male';
 
@@ -164,6 +199,62 @@ export interface AIVoiceOption {
   gender: 'female' | 'male';
   language: string;
   description: string;
+}
+
+export interface PiperVoiceOption {
+  id: string;
+  sample_rate: number;
+  language: string;
+  quality: string;
+  num_speakers: number;
+  model_version?: string;
+  language_name?: string;
+  accent?: string;
+  country?: string;
+  size_bytes?: number;
+  size_mb?: number;
+  phoneme_type?: string;
+  compatible?: boolean;
+  compatibility_summary?: string;
+  compatibility_warnings?: string[];
+  is_default?: boolean;
+}
+
+export interface PiperVoiceCatalogItem {
+  id: string;
+  name: string;
+  language_code: string;
+  language_name: string;
+  accent: string;
+  quality: string;
+  sample_rate: number;
+  num_speakers: number;
+  estimated_size_mb: number;
+  description: string;
+  installed: boolean;
+  is_default: boolean;
+  size_bytes: number;
+  compatible: boolean;
+}
+
+export interface PiperVoiceValidationResult {
+  id: string;
+  valid: boolean;
+  compatible: boolean;
+  onnx_exists: boolean;
+  config_exists: boolean;
+  size_bytes: number;
+  sample_rate: number;
+  language_code: string;
+  language_name: string;
+  accent: string;
+  quality: string;
+  phoneme_type: string;
+  piper_version: string;
+  model_version: string;
+  summary: string;
+  warnings: string[];
+  errors: string[];
 }
 
 export interface StoredDocumentMeta {
@@ -191,6 +282,7 @@ export interface ReadingCheckpoint {
   queueIndex: number;
   excerpt: string;
   stoppedAt: number;
+  audioTimeMs?: number;
 }
 
 export interface ReadingPositionState {
@@ -202,6 +294,10 @@ export interface ReadingPositionState {
   updatedAt: number;
   checkpointSentenceId?: string | null;
   checkpointStoppedAt?: number | null;
+  checkpointAudioTimeMs?: number | null;
+  checkpointVoiceId?: string | null;
+  checkpointSpeed?: number | null;
+  checkpointRevision?: number | null;
 }
 
 export interface BookmarkItem {
@@ -235,6 +331,32 @@ export interface SearchMatch {
   rects: NormalizedRect[];
 }
 
+export interface SpokenContentPreferences {
+  includeHeadings: boolean;
+  includeBody: boolean;
+  includeTables: boolean;
+  includeFootnotes: boolean;
+  includeHeadersFooters: boolean;
+  mathExpressions: boolean;
+  abbreviations: boolean;
+}
+
+export interface PreprocessingDecisionRecord {
+  id: string;
+  pageNumber: number;
+  paragraphId: string;
+  sentenceId?: string;
+  contentKind: ParagraphContentKind;
+  action: 'included' | 'skipped' | 'transformed';
+  reason: string;
+  originalText: string;
+  spokenText: string | null;
+  appliedRules: string[];
+  columnIndex?: number;
+  headingLevel?: number;
+  queueIndex?: number;
+}
+
 export interface UserPreferences {
   theme: 'light' | 'dark';
   speed: number;
@@ -242,11 +364,16 @@ export interface UserPreferences {
   pitch: number;
   ttsProvider: TTSProviderId;
   userChosenProvider: boolean;
+  allowExternalTtsProviders: boolean;
   narrationStyle: NarrationStyleId;
   selectedBrowserVoiceURI: string;
+  selectedPiperVoice: string;
   selectedAiVoice: string;
   languageFilter: string;
   genderFilter: VoiceGender;
+  voiceSelectionMode: 'auto' | 'manual';
+  autoPageNavigation: boolean;
+  spokenContent: SpokenContentPreferences;
 }
 
 export interface AssistantMessage {
@@ -255,4 +382,90 @@ export interface AssistantMessage {
   content: string;
   pageNumber?: number;
   createdAt: number;
+}
+
+export type DashboardSection =
+  | 'tts'
+  | 'reader'
+  | 'voices'
+  | 'audio'
+  | 'history'
+  | 'performance'
+  | 'settings';
+
+export interface GenerationHistoryEntry {
+  id: string;
+  createdAt: number;
+  source: 'tts' | 'reader';
+  documentTitle?: string;
+  pageNumber?: number;
+  inputText: string;
+  spokenText: string;
+  voiceId: string;
+  provider: TTSProviderId;
+  speed: number;
+  durationSec: number;
+  synthMs: number;
+  rtf: number;
+  cached: boolean;
+  alignmentMode: 'piper-phoneme-duration' | 'sentence-only';
+  status: 'completed' | 'error';
+  errorMessage?: string;
+  cacheKey?: string;
+}
+
+export interface PiperLatencySample {
+  id: string;
+  timestamp: number;
+  voiceId: string;
+  textPreview: string;
+  textLength: number;
+  synthMs: number;
+  audioDurationMs: number;
+  rtf: number;
+  cached: boolean;
+}
+
+export interface PiperBackendMetrics {
+  cpu_count: number;
+  intra_op_threads: number;
+  process_cpu_percent: number;
+  cpu_metric_kind: 'measured' | 'estimated';
+  process_rss_mb: number;
+  system_total_ram_mb: number;
+  system_ram_used_percent: number;
+  ram_metric_kind: 'measured' | 'estimated';
+  current_voice: string;
+  loaded_voices: string[];
+  model_loading_status: 'ready' | 'loading' | 'unloaded' | 'error';
+  model_last_error: string | null;
+  active_workers: number;
+  queued_requests: number;
+  active_inferences: number;
+  cached_models_loaded: number;
+  model_cache_hits: number;
+  total_syntheses: number;
+  total_audio_sec: number;
+  total_chars_generated: number;
+  avg_synthesis_ms: number;
+  avg_rtf: number;
+  last_synthesis_ms: number;
+  last_audio_ms: number;
+  last_rtf: number;
+  generation_speed_realtime_x: number;
+  generation_speed_chars_per_sec: number;
+  speed_metric_kind: 'measured' | 'estimated';
+  uptime_sec: number;
+  audio_cache: {
+    enabled: boolean;
+    disk_cache_enabled: boolean;
+    memory_entries: number;
+    memory_bytes: number;
+    disk_entries: number;
+    disk_bytes: number;
+    hits: number;
+    misses: number;
+    corruptions_detected: number;
+    expirations: number;
+  };
 }

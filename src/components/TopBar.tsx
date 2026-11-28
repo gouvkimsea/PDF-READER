@@ -25,6 +25,7 @@ interface TopBarProps {
   zoom: number;
   theme: 'light' | 'dark';
   isOnline: boolean;
+  piperAvailable?: boolean;
   isFullscreen: boolean;
   leftSidebarOpen: boolean;
   rightSidebarOpen: boolean;
@@ -53,6 +54,7 @@ export function TopBar({
   zoom,
   theme,
   isOnline,
+  piperAvailable = false,
   isFullscreen,
   leftSidebarOpen,
   rightSidebarOpen,
@@ -270,13 +272,21 @@ export function TopBar({
         {!isOnline && (
           <span
             data-testid="offline-status-badge"
-            title="Offline mode — all PDF reading, search, notes, and browser voices remain active locally"
-            className={`h-8 items-center gap-1 rounded-lg border border-amber-300/80 bg-amber-50 px-2 text-[11px] font-medium text-amber-900 whitespace-nowrap sm:h-9 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-200 ${
-              searchOpen ? 'hidden sm:inline-flex' : 'inline-flex'
-            }`}
+            title={
+              piperAvailable
+                ? 'Offline mode — local Piper TTS, PDF reading, search, and notes remain active offline'
+                : 'Offline mode — PDF reading, search, notes, and local OS voices remain active'
+            }
+            className={`h-8 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium whitespace-nowrap sm:h-9 ${
+              piperAvailable
+                ? 'border-emerald-300/80 bg-emerald-50 text-emerald-900 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-200'
+                : 'border-amber-300/80 bg-amber-50 text-amber-900 dark:border-amber-800/80 dark:bg-amber-950/60 dark:text-amber-200'
+            } ${searchOpen ? 'hidden sm:inline-flex' : 'inline-flex'}`}
           >
             <WifiOff className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden md:inline">Offline</span>
+            <span className="hidden md:inline">
+              {piperAvailable ? 'Offline · Local TTS Ready' : 'Offline · Local Mode'}
+            </span>
           </span>
         )}
 
