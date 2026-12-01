@@ -289,6 +289,22 @@ export function TextToSpeechSection({
     }
   }, [speed, volume]);
 
+  // 60Hz RAF loop while playing so the blue word highlight never lags behind ~250ms ontimeupdate ticks
+  useEffect(() => {
+    if (!isPlaying || typeof requestAnimationFrame !== 'function') return;
+    let rafId = 0;
+    const tick = () => {
+      const audio = audioRef.current;
+      if (!audio || audio.paused || audio.ended) return;
+      setCurrentTimeSec(audio.currentTime);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, [isPlaying]);
+
   const runSynthesis = async (
     targetText: string,
     targetVoice: string,
