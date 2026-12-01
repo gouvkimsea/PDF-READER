@@ -220,6 +220,8 @@ export default function App() {
   const [activeDocMeta, setActiveDocMeta] = useState<StoredDocumentMeta | null>(null);
   const [pdfDoc, setPdfDoc] = useState<LoadedPdfDocument | null>(null);
   const [pageModels, setPageModels] = useState<PageTextModel[]>([]);
+  const pageModelsRef = useRef<PageTextModel[]>(pageModels);
+  pageModelsRef.current = pageModels;
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
   const [zoom, setZoom] = useState<number>(1.5);
@@ -1437,7 +1439,7 @@ export default function App() {
         setNotes(docNotes);
         setLibraryDocs(updatedMetas);
 
-        const freshQueue = buildReadingQueue(pages, extractedChapters);
+        const freshQueue = buildReadingQueue(pages, extractedChapters, prefsRef.current.spokenContent);
         if (savedPos && savedPos.currentPage >= 1 && savedPos.currentPage <= loadedPdf.numPages) {
           setCurrentPage(savedPos.currentPage);
           const restoredIdx = savedPos.currentSentenceId
@@ -1694,6 +1696,15 @@ export default function App() {
         if (updated.length > 0) {
           await openDocumentById(updated[0].id);
         } else {
+          checkpointRef.current = null;
+          setCheckpoint(null);
+          setBookmarks([]);
+          setNotes([]);
+          setResumePrompt(null);
+          setActiveQueueIndex(0);
+          setSearchQuery('');
+          setAssistantMessages([]);
+          setAssistantError(null);
           setPdfDoc(null);
           setActiveDocMeta(null);
           setPageModels([]);
@@ -2670,7 +2681,7 @@ export default function App() {
         }
       );
     },
-    [aiAvailable, stopPlayback]
+    [resolveActiveEngine, stopPlayback]
   );
 
   // Direct reading triggers from document interactions
@@ -2773,22 +2784,32 @@ export default function App() {
           rendered.height
         );
 
-        const nextPages = pageModels.map((pm) =>
+        const nextPages = pageModelsRef.current.map((pm) =>
           pm.pageNumber === pageNumber ? newPageModel : pm
         );
+        pageModelsRef.current = nextPages;
         setPageModels(nextPages);
 
         const nextOcrPages = {
-          ...(activeDocMeta.ocrPages ?? {}),
+          ...(activeDocMetaRef.current?.ocrPages ?? activeDocMeta.ocrPages ?? {}),
           [pageNumber]: extractedParas,
         };
+        if (activeDocMetaRef.current && activeDocMetaRef.current.id === activeDocMeta.id) {
+          activeDocMetaRef.current = {
+            ...activeDocMetaRef.current,
+            hasTextLayer: true,
+            ocrPages: nextOcrPages,
+          };
+        }
+        setActiveDocMeta((prev) =>
+          prev && prev.id === activeDocMeta.id
+            ? { ...prev, hasTextLayer: true, ocrPages: nextOcrPages }
+            : prev
+        );
         await updateDocumentMeta(activeDocMeta.id, {
           hasTextLayer: true,
           ocrPages: nextOcrPages,
         });
-        setActiveDocMeta((prev) =>
-          prev ? { ...prev, hasTextLayer: true, ocrPages: nextOcrPages } : prev
-        );
         void saveCachedExtractedText({
           docId: activeDocMeta.id,
           schemaVersion: EXTRACTION_CACHE_VERSION,
@@ -2804,7 +2825,7 @@ export default function App() {
         setOcrLoadingPages((prev) => ({ ...prev, [pageNumber]: false }));
       }
     },
-    [activeDocMeta, chapters, pageModels, pdfDoc]
+    [activeDocMeta, chapters, pdfDoc]
   );
 
   // Bookmarks CRUD
@@ -3331,7 +3352,18 @@ export default function App() {
                 localCacheCount={audioCacheStats.count}
                 localCacheBytes={audioCacheStats.totalBytes}
                 historyCount={generationHistory.length}
-                onUpdatePrefs={(patch) => setPrefs((prev) => ({ ...prev, ...patch }))}
+                onUpdatePrefs={(patch) => {
+                  const { speed: nextSpeed, volume: nextVolume, ...rest } = patch;
+                  if (Object.keys(rest).length > 0) {
+                    setPrefs((prev) => ({ ...prev, ...rest }));
+                  }
+                  if (typeof nextSpeed === 'number') {
+                    handleSpeedChange(nextSpeed);
+                  }
+                  if (typeof nextVolume === 'number') {
+                    handleVolumeChange(nextVolume);
+                  }
+                }}
                 onUpdateSpokenContent={handleUpdateSpokenContent}
                 onChangePiperApiKey={handleChangePiperApiKey}
                 onProviderChange={handleProviderChange}

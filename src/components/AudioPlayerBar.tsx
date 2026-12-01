@@ -306,7 +306,7 @@ export function AudioPlayerBar({
               disabled={retryingProvider}
               className="inline-flex items-center gap-1 rounded-md bg-amber-800 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-amber-900 disabled:opacity-50 dark:bg-amber-600 dark:hover:bg-amber-500"
             >
-              <RefreshCw className={`h-3 w-3 ${retryingProvider ? 'spin animate-spin' : ''}`} />
+              <RefreshCw className={`h-3 w-3 ${retryingProvider ? 'animate-spin' : ''}`} />
               <span>{retryingProvider ? 'Retrying...' : 'Retry'}</span>
             </button>
             <button
