@@ -179,3 +179,81 @@ test('maps verified backend timestamps through SpeechPreprocessor onto original 
   assert.equal(fetchCount, 1);
   assert.deepEqual(repeatModes, ['word', 'word']);
 });
+
+test('PiperVoiceEngine RAF sync loop tracks short words between sparse ontimeupdate events', async () => {
+  const g = globalThis as Record<string, unknown>;
+  const origRaf = g.requestAnimationFrame;
+  const origCancelRaf = g.cancelAnimationFrame;
+
+  const queued = new Map<number, FrameRequestCallback>();
+  let nextId = 1;
+  g.requestAnimationFrame = (cb: FrameRequestCallback) => {
+    const id = nextId++;
+    queued.set(id, cb);
+    return id;
+  };
+  g.cancelAnimationFrame = (id: number) => {
+    queued.delete(id);
+  };
+
+  try {
+    const sentence = 'See the cat.';
+    // Short word "the" lasts only 60ms (140..200ms) — shorter than browser ~250ms ontimeupdate
+    const timings: Array<[number, number, number, number]> = [
+      [0, 3, 20, 120],
+      [4, 7, 140, 200],
+      [8, 12, 220, 480],
+    ];
+    const encoded = Buffer.from(JSON.stringify(timings), 'utf8').toString('base64');
+
+    const audioElements: FakeAudioElement[] = [];
+    const engine = new PiperVoiceEngine({
+      useIndexedDbCache: false,
+      fetchImpl: (async () =>
+        new Response(createValidTestWav(), {
+          status: 200,
+          headers: {
+            'content-type': 'audio/wav',
+            'x-alignment-mode': 'piper-phoneme-duration',
+            'x-word-timestamps': encoded,
+          },
+        })) as typeof fetch,
+      audioFactory: (src) => {
+        const el = new FakeAudioElement(src);
+        audioElements.push(el);
+        return el as unknown as HTMLAudioElement;
+      },
+    });
+
+    const words: string[] = [];
+    await engine.speak(
+      { text: sentence, rate: 1.0, volume: 1.0, voiceId: 'en_US-lessac-medium' },
+      {
+        onWordBoundary: (start, len = 1) => {
+          words.push(sentence.slice(start, start + len));
+        },
+      }
+    );
+
+    const audio = audioElements[0];
+    const flushFrame = (timeSec: number) => {
+      audio.currentTime = timeSec;
+      const entries = [...queued.entries()];
+      queued.clear();
+      for (const [, cb] of entries) cb(timeSec * 1000);
+    };
+
+    // Simulate frame-by-frame playback with ZERO ontimeupdate calls
+    flushFrame(0.05);
+    flushFrame(0.16);
+    flushFrame(0.25);
+    assert.deepEqual(words, ['See', 'the', 'cat.']);
+
+    // Pausing cancels the RAF sync loop cleanly
+    engine.pause();
+    assert.equal(queued.size, 0);
+  } finally {
+    g.requestAnimationFrame = origRaf;
+    g.cancelAnimationFrame = origCancelRaf;
+  }
+});

@@ -99,11 +99,12 @@ function clamp01(value: number): number {
 }
 
 function estimateCharWidthWeight(ch: string): number {
-  if (ch === ' ') return 0.55;
-  if ('ilIjtfr1.,:;|\'`!'.includes(ch)) return 0.52;
-  if ('mwMW@%&—'.includes(ch)) return 1.42;
-  if (/[A-Z0-9]/.test(ch)) return 1.08;
-  return 0.95;
+  if (ch === ' ') return 0.52;
+  if ('ilI.,:;|\'`!'.includes(ch)) return 0.38;
+  if ('jtrf()[]{}'.includes(ch)) return 0.54;
+  if ('mwMW@%&—'.includes(ch)) return 1.48;
+  if (/[A-Z0-9]/.test(ch)) return 1.05;
+  return 0.94;
 }
 
 function computeRawCharRects(

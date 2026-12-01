@@ -373,6 +373,47 @@ def _tokenize_spans(text: str) -> list[tuple[str, int, int]]:
     ]
 
 
+def _subalign_replace_block(
+    spoken_slice: Sequence[tuple[str, int, int]],
+    source_slice: Sequence[tuple[str, int, int]],
+) -> list[tuple[int, int]]:
+    """
+    Monotonically map each spoken token in a multi-token replace block onto its best
+    matching source token(s) without collapsing distinct source words into one blob.
+    """
+    n_sp = len(spoken_slice)
+    n_src = len(source_slice)
+    if n_src == 1:
+        return [(source_slice[0][1], source_slice[0][2])] * n_sp
+
+    # Split alphanumeric subtokens for similarity matching (e.g. "12-15." -> {"12", "15"}, "O(n^2)" -> {"o", "n", "2"})
+    def _subtokens(tok: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", tok.lower()))
+
+    sp_subs = [_subtokens(t[0]) for t in spoken_slice]
+    src_subs = [_subtokens(t[0]) for t in source_slice]
+
+    # Monotonic DP maximizing subtoken overlap + proportional position alignment
+    assigned_idx: list[int] = [0] * n_sp
+    cursor = 0
+    for i in range(n_sp):
+        expected_j = (i * (n_src - 1)) / float(max(1, n_sp - 1))
+        best_j = cursor
+        best_score = -10**9
+        for j in range(cursor, n_src):
+            overlap = len(sp_subs[i] & src_subs[j])
+            # Encourage progressing onto unvisited source words proportionally
+            dist_penalty = abs(j - expected_j) * 0.35
+            score = overlap * 4.0 - dist_penalty
+            if score > best_score:
+                best_score = score
+                best_j = j
+        assigned_idx[i] = best_j
+        cursor = best_j
+
+    return [(source_slice[j][1], source_slice[j][2]) for j in assigned_idx]
+
+
 def map_spoken_timings_to_source_text(
     timings: Sequence[WordTiming],
     spoken_text: str,
@@ -425,11 +466,19 @@ def map_spoken_timings_to_source_text(
                 src_tok = source_tokens[j1 + k]
                 token_char_map[(sp_tok[1], sp_tok[2])] = (src_tok[1], src_tok[2])
         elif tag == "replace" and (i2 - i1) > 0 and (j2 - j1) > 0:
-            src_start = source_tokens[j1][1]
-            src_end = source_tokens[j2 - 1][2]
-            for sp_idx in range(i1, i2):
-                sp_tok = spoken_tokens[sp_idx]
-                token_char_map[(sp_tok[1], sp_tok[2])] = (src_start, src_end)
+            if (i2 - i1) >= 2 and (j2 - j1) >= 2:
+                sub_spans = _subalign_replace_block(
+                    spoken_tokens[i1:i2], source_tokens[j1:j2]
+                )
+                for offset, sp_idx in enumerate(range(i1, i2)):
+                    sp_tok = spoken_tokens[sp_idx]
+                    token_char_map[(sp_tok[1], sp_tok[2])] = sub_spans[offset]
+            else:
+                src_start = source_tokens[j1][1]
+                src_end = source_tokens[j2 - 1][2]
+                for sp_idx in range(i1, i2):
+                    sp_tok = spoken_tokens[sp_idx]
+                    token_char_map[(sp_tok[1], sp_tok[2])] = (src_start, src_end)
         elif tag == "delete":
             anchor_pos = source_tokens[min(j1, len(source_tokens) - 1)]
             for sp_idx in range(i1, i2):
@@ -440,16 +489,16 @@ def map_spoken_timings_to_source_text(
     for t in timings:
         span = token_char_map.get((t.char_start, t.char_end))
         if span is None:
-            # Find nearest token span by overlap
-            best = next(
-                (
-                    v
-                    for (cs, ce), v in token_char_map.items()
-                    if min(ce, t.char_end) > max(cs, t.char_start)
-                ),
-                (0, len(source_text)),
-            )
-            span = best
+            # Union across all overlapping token spans so multi-token coalesced chunks never truncate trailing words
+            overlapping = [
+                v
+                for (cs, ce), v in token_char_map.items()
+                if min(ce, t.char_end) > max(cs, t.char_start)
+            ]
+            if overlapping:
+                span = (min(v[0] for v in overlapping), max(v[1] for v in overlapping))
+            else:
+                span = (0, len(source_text))
         next_wt = WordTiming(
             word=source_text[span[0] : span[1]] or t.word,
             char_start=source_offset + span[0],

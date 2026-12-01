@@ -32,6 +32,18 @@ import type {
 const EMPTY_SEARCH_MATCHES: SearchMatch[] = [];
 const NOOP_SUBSCRIBE = () => () => { };
 
+function collectTextNodes(root: Node): Text[] {
+  if (root.nodeType === Node.TEXT_NODE) return [root as Text];
+  const nodes: Text[] = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let cur: Node | null = walker.nextNode();
+  while (cur) {
+    nodes.push(cur as Text);
+    cur = walker.nextNode();
+  }
+  return nodes;
+}
+
 function measureSourceSpansInTextLayer(
   sourceSpans: readonly SourceSpanSlice[],
   textDivs: readonly HTMLElement[],
@@ -47,30 +59,38 @@ function measureSourceSpansInTextLayer(
   for (const slice of sourceSpans) {
     const div = textDivs[slice.spanIndex];
     if (!div || !div.isConnected) continue;
-    const textNode = div.firstChild;
-    if (!textNode || textNode.nodeType !== Node.TEXT_NODE) continue;
-    const nodeLen = textNode.textContent?.length ?? 0;
-    const start = Math.max(0, Math.min(slice.start, nodeLen));
-    const end = Math.max(start, Math.min(slice.end, nodeLen));
-    if (end <= start) continue;
+    const textNodes = collectTextNodes(div);
+    if (textNodes.length === 0) continue;
 
-    try {
-      range.setStart(textNode, start);
-      range.setEnd(textNode, end);
-      const clientRects = range.getClientRects();
-      for (let i = 0; i < clientRects.length; i++) {
-        const r = clientRects[i];
-        if (r.width <= 0.5 || r.height <= 0.5) continue;
-        const nx = Math.max(0, Math.min(1, (r.left - surfaceRect.left) / surfaceRect.width));
-        const ny = Math.max(0, Math.min(1, (r.top - surfaceRect.top) / surfaceRect.height));
-        const nw = Math.max(0, Math.min(1 - nx, r.width / surfaceRect.width));
-        const nh = Math.max(0, Math.min(1 - ny, r.height / surfaceRect.height));
-        if (nw > 0 && nh > 0) {
-          rects.push({ x: nx, y: ny, w: nw, h: nh });
+    let offset = 0;
+    for (const textNode of textNodes) {
+      const nodeLen = textNode.textContent?.length ?? 0;
+      const nodeStart = offset;
+      const nodeEnd = offset + nodeLen;
+      offset = nodeEnd;
+
+      const localStart = Math.max(0, slice.start - nodeStart);
+      const localEnd = Math.min(nodeLen, slice.end - nodeStart);
+      if (localEnd <= localStart) continue;
+
+      try {
+        range.setStart(textNode, localStart);
+        range.setEnd(textNode, localEnd);
+        const clientRects = range.getClientRects();
+        for (let i = 0; i < clientRects.length; i++) {
+          const r = clientRects[i];
+          if (r.width <= 0.5 || r.height <= 0.5) continue;
+          const nx = Math.max(0, Math.min(1, (r.left - surfaceRect.left) / surfaceRect.width));
+          const ny = Math.max(0, Math.min(1, (r.top - surfaceRect.top) / surfaceRect.height));
+          const nw = Math.max(0, Math.min(1 - nx, r.width / surfaceRect.width));
+          const nh = Math.max(0, Math.min(1 - ny, r.height / surfaceRect.height));
+          if (nw > 0 && nh > 0) {
+            rects.push({ x: nx, y: ny, w: nw, h: nh });
+          }
         }
+      } catch {
+        // Ignore transient Range errors during layer updates
       }
-    } catch {
-      // Ignore transient Range errors during layer updates
     }
   }
 
@@ -698,7 +718,7 @@ const PdfPageView = React.memo(function PdfPageView({
         onMouseMove={handleSurfaceMouseMove}
         onMouseLeave={() => setHoveredSentenceId(null)}
         onClick={handleSurfaceClick}
-        className="group relative overflow-hidden rounded-lg border border-slate-300/80 bg-white shadow-[0_6px_28px_rgba(15,23,42,0.10)] dark:border-slate-700/80 dark:shadow-[0_8px_32px_rgba(0,0,0,0.48)]"
+        className="group relative overflow-hidden rounded-lg bg-white ring-1 ring-slate-300/80 shadow-[0_6px_28px_rgba(15,23,42,0.10)] dark:ring-slate-700/80 dark:shadow-[0_8px_32px_rgba(0,0,0,0.48)]"
         style={{ width: `${renderedSize.width}px`, height: `${renderedSize.height}px` }}
       >
         <canvas

@@ -438,6 +438,15 @@ export class PiperVoiceEngine implements TTSProvider {
   private pendingOnEnd: ((durationMs?: number) => void) | null = null;
   private lastKnownDurationMs = 0;
   private activeSyncHandler: ((forceReemit?: boolean) => void) | null = null;
+  private syncRafId: number | null = null;
+  private startSyncLoopFn: (() => void) | null = null;
+
+  private stopSyncLoop(): void {
+    if (this.syncRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.syncRafId);
+      this.syncRafId = null;
+    }
+  }
 
   private fadeController = new VolumeFadeController({
     readVolume: () => this.activeAudio?.volume ?? this.targetVolume,
@@ -1635,6 +1644,8 @@ export class PiperVoiceEngine implements TTSProvider {
   }
 
   private cleanupAudio(): void {
+    this.stopSyncLoop();
+    this.startSyncLoopFn = null;
     this.fadeController.cancel();
     this.activeSyncHandler = null;
     if (this.activeAudio) {
@@ -1678,6 +1689,7 @@ export class PiperVoiceEngine implements TTSProvider {
 
   pause(): void {
     this.prefetchQueue.pause();
+    this.stopSyncLoop();
     if (!this.activeAudio) {
       this.isPausedState = true;
       return;
@@ -1741,6 +1753,7 @@ export class PiperVoiceEngine implements TTSProvider {
       durationMs: DEFAULT_RESUME_FADE_IN_MS,
     });
     this.activeSyncHandler?.(true);
+    this.startSyncLoopFn?.();
   }
 
   syncNow(): void {
@@ -1915,12 +1928,17 @@ export class PiperVoiceEngine implements TTSProvider {
         }
       };
 
-      const emitTimeUpdate = () => {
+      let lastTimeEmitMs = -1;
+      const emitTimeUpdate = (force = false) => {
         if (token !== this.sessionToken || this.activeAudio !== audio) return;
         const durationMs = readDurationMs();
         const currentTimeMs = Number.isFinite(audio.currentTime)
           ? Math.max(0, audio.currentTime * 1000)
           : 0;
+        if (!force && lastTimeEmitMs >= 0 && Math.abs(currentTimeMs - lastTimeEmitMs) < 90) {
+          return;
+        }
+        lastTimeEmitMs = currentTimeMs;
         callbacks.onTimeUpdate?.(currentTimeMs, durationMs);
       };
 
@@ -1944,9 +1962,32 @@ export class PiperVoiceEngine implements TTSProvider {
 
       this.activeSyncHandler = (forceReemit = false) => {
         if (token !== this.sessionToken || this.activeAudio !== audio) return;
-        emitTimeUpdate();
+        emitTimeUpdate(true);
         handleRealTimestampSync(forceReemit);
       };
+
+      const startSyncLoop = () => {
+        if (typeof requestAnimationFrame !== 'function') return;
+        if (this.syncRafId !== null) return;
+        const tick = () => {
+          this.syncRafId = null;
+          if (
+            token !== this.sessionToken ||
+            this.activeAudio !== audio ||
+            this.isPausedState ||
+            audio.paused ||
+            audio.ended
+          ) {
+            return;
+          }
+          emitTimeUpdate(false);
+          handleRealTimestampSync(false);
+          checkParagraphFadeOut();
+          this.syncRafId = requestAnimationFrame(tick);
+        };
+        this.syncRafId = requestAnimationFrame(tick);
+      };
+      this.startSyncLoopFn = startSyncLoop;
 
       const checkParagraphFadeOut = () => {
         if (
@@ -2039,28 +2080,30 @@ export class PiperVoiceEngine implements TTSProvider {
             }
           }
         }
-        emitTimeUpdate();
+        emitTimeUpdate(true);
         handleRealTimestampSync();
+        startSyncLoop();
       };
 
       audio.ontimeupdate = () => {
         if (token !== this.sessionToken || this.activeAudio !== audio) return;
         if (audio.paused || audio.ended) return;
-        emitTimeUpdate();
+        emitTimeUpdate(true);
         handleRealTimestampSync();
         checkParagraphFadeOut();
       };
 
       audio.onseeked = () => {
         if (token !== this.sessionToken || this.activeAudio !== audio) return;
-        emitTimeUpdate();
+        emitTimeUpdate(true);
         handleRealTimestampSync(true);
       };
 
       audio.onended = () => {
         if (token !== this.sessionToken) return;
+        this.stopSyncLoop();
         const durationMs = readDurationMs();
-        emitTimeUpdate();
+        emitTimeUpdate(true);
         this.isFadingOutForParagraphEnd = false;
         if (this.isPausedState || this.isFadingOutToPause) {
           this.isFadingOutToPause = false;

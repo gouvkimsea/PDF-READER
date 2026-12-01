@@ -1108,43 +1108,59 @@ export default function App() {
               if (!sentenceObj) return;
               lastSpokenCharOffsetRef.current = charIndex;
               if (sentenceObj.words.length > 0) {
-                const matchedWord = findWordBoxByCharIndex(
-                  sentenceObj.words,
-                  charIndex,
-                  charLength
-                );
+                const rangeLen =
+                  typeof charLength === 'number' && charLength > 0 ? charLength : 0;
+                const rangeEnd = charIndex + rangeLen;
+                const overlappingWords =
+                  rangeLen > 0
+                    ? sentenceObj.words.filter(
+                        (w) => w.endChar > charIndex && w.startChar < rangeEnd
+                      )
+                    : [];
+                const matchedWord =
+                  overlappingWords[0] ??
+                  findWordBoxByCharIndex(sentenceObj.words, charIndex, charLength);
                 if (matchedWord) {
+                  const lastMatchedWord =
+                    overlappingWords.length > 1
+                      ? overlappingWords[overlappingWords.length - 1]
+                      : matchedWord;
                   lastSpokenCharOffsetRef.current = matchedWord.startChar;
-                  const rangeLen =
-                    typeof charLength === 'number' && charLength > 0 ? charLength : 0;
-                  const rangeEnd = charIndex + rangeLen;
+                  const isMultiWordSpan = overlappingWords.length > 1;
                   const isSubWordSplit =
+                    !isMultiWordSpan &&
                     rangeLen > 0 &&
-                    /[—–/]/.test(matchedWord.text) &&
+                    /[-—–/]/.test(matchedWord.text) &&
                     (charIndex > matchedWord.startChar || rangeEnd < matchedWord.endChar);
                   const hlStart = isSubWordSplit
                     ? Math.max(matchedWord.startChar, charIndex)
                     : matchedWord.startChar;
                   const hlEnd = isSubWordSplit
                     ? Math.min(matchedWord.endChar, rangeEnd)
-                    : matchedWord.endChar;
+                    : lastMatchedWord.endChar;
                   const located = locateSentenceRange(sentenceObj, hlStart, hlEnd);
                   const rects =
                     located.rects.length > 0
                       ? located.rects
-                      : matchedWord.rects && matchedWord.rects.length > 0
-                        ? matchedWord.rects
-                        : [matchedWord.rect];
+                      : isMultiWordSpan
+                        ? overlappingWords.flatMap((w) =>
+                            w.rects && w.rects.length > 0 ? w.rects : [w.rect]
+                          )
+                        : matchedWord.rects && matchedWord.rects.length > 0
+                          ? matchedWord.rects
+                          : [matchedWord.rect];
                   const sourceSpans =
                     located.sourceSpans.length > 0
                       ? located.sourceSpans
-                      : matchedWord.sourceSpans ?? null;
+                      : isMultiWordSpan
+                        ? overlappingWords.flatMap((w) => w.sourceSpans ?? [])
+                        : matchedWord.sourceSpans ?? null;
                   setWordModeFlag(true);
                   wordHighlightStoreRef.current?.schedule({
                     sentenceId: item.sentenceId,
                     pageNumber: item.pageNumber,
                     rects,
-                    sourceSpans,
+                    sourceSpans: sourceSpans && sourceSpans.length > 0 ? sourceSpans : null,
                     range: { startChar: hlStart, endChar: hlEnd },
                   });
                 }

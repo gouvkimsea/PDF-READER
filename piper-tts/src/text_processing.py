@@ -65,7 +65,23 @@ _ABBREVIATIONS = frozenset(
         "ltd",
         "corp",
         "fig",
+        "figs",
         "eq",
+        "eqs",
+        "tab",
+        "sec",
+        "sect",
+        "ch",
+        "chap",
+        "def",
+        "thm",
+        "cor",
+        "prop",
+        "alg",
+        "ref",
+        "refs",
+        "eds",
+        "ed",
         "no",
         "vol",
         "pp",
@@ -208,13 +224,22 @@ def split_paragraph_into_sentences(
             while end < n and para[end] in _SENTENCE_END_PUNCT:
                 end += 1
 
-            # Ignore abbreviation periods, decimals, or leading numbered heading prefixes unless followed by another end mark.
+            # Ignore abbreviation periods, decimals, "et al.", or leading numbered heading prefixes unless followed by another end mark.
             prefix_before_dot = para[start:i].strip()
+            is_et_al = (
+                ch == "."
+                and end == i + 1
+                and i >= 2
+                and para[i - 2 : i].lower() == "al"
+                and (i == 2 or para[i - 3].isspace())
+                and re.search(r"\bet\s+$", para[start : i - 2], re.IGNORECASE) is not None
+            )
             if (
                 ch == "."
                 and end == i + 1
                 and (
-                    _looks_like_abbreviation(para, i)
+                    is_et_al
+                    or _looks_like_abbreviation(para, i)
                     or (
                         re.fullmatch(r"(?:\d+(?:\.\d+)*|[IVXLCDM]{1,5})", prefix_before_dot) is not None
                         and bool(para[end:].strip())

@@ -117,3 +117,18 @@ class TestPiperWordAlignment(unittest.TestCase):
                 self.assertEqual(body["alignment_mode"], "piper-phoneme-duration")
                 self.assertEqual(len(body["word_timestamps"]), 3)
                 self.assertEqual(body["word_timestamps"][0]["word"], "Synchronized")
+
+    def test_academic_abbreviations_and_multi_token_replace_preserve_all_source_words(self) -> None:
+        raw = "We evaluate O(n^2) vs. O(n log n) in Sec. 3.1, pp. 12–15."
+        _, res = self.engine.synthesize_to_bytes(raw, use_cache=False)
+        self.assertEqual(res.alignment_mode, "piper-phoneme-duration")
+        slices = [raw[w["char_start"] : w["char_end"]] for w in res.word_timestamps]
+        self.assertIn("We", slices)
+        self.assertIn("evaluate", slices)
+        self.assertIn("Sec.", slices)
+        self.assertIn("3.1,", slices)
+        # Ensure trailing page range "12–15." is never dropped during chunk-level mapping
+        self.assertTrue(any("12–15" in s for s in slices), f"Expected 12–15 in {slices}")
+        # Ensure "O(n^2)" and "vs." are not collapsed into a single blob
+        self.assertTrue(any("O(n^2)" in s for s in slices), f"Expected O(n^2) in {slices}")
+        self.assertTrue(any("vs." in s for s in slices), f"Expected vs. in {slices}")
