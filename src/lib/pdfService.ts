@@ -76,7 +76,12 @@ async function runExtractionWorker(
   const id = workerMsgSeq++;
   return new Promise<ExtractionWorkerResponse>((resolve, reject) => {
     pendingWorkerRequests.set(id, { resolve, reject });
-    worker.postMessage({ ...payload, id });
+    try {
+      worker.postMessage({ ...payload, id });
+    } catch (err) {
+      pendingWorkerRequests.delete(id);
+      reject(err instanceof Error ? err : new Error('Failed to post message to extraction worker.'));
+    }
   }).catch(() => null);
 }
 
@@ -97,12 +102,16 @@ function yieldToMainThread(): Promise<void> {
   });
 }
 
+const MAX_PDF_IMAGE_PIXELS = 64 * 1024 * 1024;
+
 export async function loadPdfFromArrayBuffer(buffer: ArrayBuffer): Promise<LoadedPdfDocument> {
   // Always clone a Uint8Array copy so PDF.js worker transfer never detaches caller's ArrayBuffer
   const data = new Uint8Array(buffer.slice(0));
   const loadingTask = pdfjsLib.getDocument({
     data,
     useSystemFonts: true,
+    enableXfa: false,
+    maxImageSize: MAX_PDF_IMAGE_PIXELS,
     // Never fetch external standard fonts or CMaps over the network when offline
     disableAutoFetch: false,
     disableStream: true,
