@@ -73,6 +73,7 @@ try:
         TTSInputError,
         TTSModelNotFoundError,
         TTSSynthesisError,
+        sanitize_public_error,
     )
     from .job_queue import BackgroundTTSJobManager, TTSJobRecord
     from .model_cache import (
@@ -172,6 +173,7 @@ except ImportError:
         TTSInputError,
         TTSModelNotFoundError,
         TTSSynthesisError,
+        sanitize_public_error,
     )
     from job_queue import BackgroundTTSJobManager, TTSJobRecord
     from model_cache import (
@@ -226,10 +228,6 @@ except ImportError:
 
 DEFAULT_MAX_REQUEST_BYTES = 256 * 1024  # 256 KB JSON cap (supports 100k-char background jobs)
 
-# Redact Windows/POSIX/UNC file paths from any error detail surfaced over HTTP.
-_PATH_REDACT_RE = re.compile(
-    r"(?:[A-Za-z]:[\\/][^\s'\"]+|\\\\[^\s'\"]+|/(?:[\w.-]+/)+[\w.-]*)"
-)
 _HEX_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 
@@ -335,8 +333,7 @@ class SecurityHeadersMiddleware:
 
 
 def _sanitize_error_detail(message: str, fallback: str) -> str:
-    cleaned = _PATH_REDACT_RE.sub("[redacted]", message).strip()
-    return cleaned if cleaned else fallback
+    return sanitize_public_error(message, fallback)
 
 
 def _get_cors_origins() -> list[str]:

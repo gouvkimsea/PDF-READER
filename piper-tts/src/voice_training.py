@@ -35,6 +35,7 @@ try:
         TTSInputError,
         TTSModelNotFoundError,
         TTSSynthesisError,
+        sanitize_public_error,
     )
     from .model_cache import VoiceModelCache, invalidate_voice_list_cache
     from .tts_engine import OfflinePiperEngine
@@ -46,6 +47,7 @@ except ImportError:
         TTSInputError,
         TTSModelNotFoundError,
         TTSSynthesisError,
+        sanitize_public_error,
     )
     from model_cache import VoiceModelCache, invalidate_voice_list_cache
     from tts_engine import OfflinePiperEngine
@@ -962,7 +964,7 @@ class VoiceTrainingManager:
             except Exception as exc:
                 with self._lock:
                     job.status = "failed"
-                    job.error = str(exc)
+                    job.error = sanitize_public_error(str(exc), "Fine-tuning job failed.")
 
         thread = threading.Thread(
             target=_worker,

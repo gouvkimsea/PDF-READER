@@ -16,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from examples.python_client import PiperTTSClient  # noqa: E402
 from src.api import create_app  # noqa: E402
+from src.errors import sanitize_public_error  # noqa: E402
 from src.audio_store import BoundedAudioStore, SynthesisAudioCache  # noqa: E402
 from src.model_cache import InferenceConcurrencyLimiter, VoiceModelCache  # noqa: E402
 from src.tts_engine import DEFAULT_MODELS_DIR  # noqa: E402
@@ -177,6 +178,17 @@ class TestPiperDeveloperPlatform(unittest.TestCase):
                 headers={"X-API-Key": "secret-key-1"},
             )
             self.assertEqual(bad_limit.status_code, 422)
+
+    def test_sanitize_public_error_redacts_internal_paths(self) -> None:
+        self.assertEqual(
+            sanitize_public_error(r"Failed opening C:\Users\User\secret\model.onnx"),
+            "Failed opening [redacted]",
+        )
+        self.assertEqual(
+            sanitize_public_error("Error reading /var/lib/piper/secret.wav"),
+            "Error reading [redacted]",
+        )
+        self.assertEqual(sanitize_public_error("   ", "Fallback error."), "Fallback error.")
 
 
 if __name__ == "__main__":

@@ -12,10 +12,10 @@ from typing import Any, Callable, Literal, Optional
 
 try:
     from .audio_store import BoundedAudioStore
-    from .errors import TTSBusyError, TTSCancelledError
+    from .errors import TTSBusyError, TTSCancelledError, sanitize_public_error
 except ImportError:
     from audio_store import BoundedAudioStore
-    from errors import TTSBusyError, TTSCancelledError
+    from errors import TTSBusyError, TTSCancelledError, sanitize_public_error
 
 JobStatus = Literal["queued", "running", "completed", "failed", "cancelled"]
 
@@ -124,7 +124,9 @@ class BackgroundTTSJobManager:
             except Exception as exc:
                 with self._lock:
                     record.status = "failed"
-                    record.error = str(exc)
+                    record.error = sanitize_public_error(
+                        str(exc), "Background synthesis job failed."
+                    )
 
         if self._submit_fn is not None:
             try:

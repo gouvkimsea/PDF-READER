@@ -179,6 +179,20 @@ export function VoiceTrainingModal({
 
   const handleImportRecording = async () => {
     if (!activeProject) return;
+    if (selectedWavFile) {
+      if (!selectedWavFile.name.toLowerCase().endsWith('.wav')) {
+        setErrorMessage('Recording audio file must have a .wav extension.');
+        return;
+      }
+      if (selectedWavFile.size <= 0 || selectedWavFile.size > 20 * 1024 * 1024) {
+        setErrorMessage('WAV recording file must be between 1 byte and 20 MB.');
+        return;
+      }
+    }
+    if (metadataCsvText.length > 500_000) {
+      setErrorMessage('Metadata CSV text exceeds the 500,000 character limit.');
+      return;
+    }
     setBusy(true);
     setErrorMessage(null);
     try {
@@ -265,11 +279,32 @@ export function VoiceTrainingModal({
       setErrorMessage('Select both trained .onnx weights and .onnx.json config files.');
       return;
     }
+    if (!importOnnxFile.name.toLowerCase().endsWith('.onnx')) {
+      setErrorMessage('Weights file must have a .onnx extension.');
+      return;
+    }
+    if (importOnnxFile.size <= 0 || importOnnxFile.size > 110 * 1024 * 1024) {
+      setErrorMessage('ONNX model weights must be between 1 byte and 110 MB.');
+      return;
+    }
+    if (importConfigFile.size <= 0 || importConfigFile.size > 2_000_000) {
+      setErrorMessage('Model config JSON must be between 1 byte and 2 MB.');
+      return;
+    }
     setBusy(true);
     setErrorMessage(null);
     try {
-      const onnxB64 = arrayBufferToBase64(await importOnnxFile.arrayBuffer());
       const cfgText = await importConfigFile.text();
+      let parsedConfig: unknown;
+      try {
+        parsedConfig = JSON.parse(cfgText);
+      } catch {
+        throw new Error('Model config file does not contain valid JSON.');
+      }
+      if (!parsedConfig || typeof parsedConfig !== 'object' || Array.isArray(parsedConfig)) {
+        throw new Error('Model config file must be a JSON object.');
+      }
+      const onnxB64 = arrayBufferToBase64(await importOnnxFile.arrayBuffer());
       const validated = await piperEngine.importStagedTrainedModel(
         importVoiceId.trim(),
         onnxB64,
