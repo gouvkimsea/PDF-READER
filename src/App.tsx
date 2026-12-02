@@ -47,6 +47,11 @@ import {
   type LoadedPdfDocument,
 } from './lib/pdfService';
 import {
+  hasPdfMagicHeader,
+  sanitizeDocumentTitle,
+  validatePdfFileSelection,
+} from './lib/pdfValidation';
+import {
   buildIntelligentReadingQueue,
   buildReadingQueue,
   computeReadingProgress,
@@ -490,7 +495,9 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    void fetch('/api/ai/status')
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    void fetch('/api/ai/status', { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : null))
       .then(
         (
@@ -510,9 +517,14 @@ export default function App() {
       )
       .catch(() => {
         if (!cancelled) setAiAvailable(false);
+      })
+      .finally(() => {
+        window.clearTimeout(timer);
       });
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      controller.abort();
     };
   }, [isOnline, prefs.allowExternalTtsProviders]);
 
@@ -1569,17 +1581,22 @@ export default function App() {
   // Handle PDF file upload (from file input or drag-and-drop)
   const handleUploadFile = useCallback(
     async (file: File) => {
-      if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') {
-        setDocLoadError('Please select a valid PDF document (.pdf).');
+      const metaError = validatePdfFileSelection(file);
+      if (metaError) {
+        setDocLoadError(metaError);
         return;
       }
 
       setDocLoadError(null);
       try {
         const buffer = await file.arrayBuffer();
+        if (!hasPdfMagicHeader(new Uint8Array(buffer, 0, Math.min(1024, buffer.byteLength)))) {
+          setDocLoadError('The selected file does not contain a valid PDF header.');
+          return;
+        }
         const testPdf = await loadPdfFromArrayBuffer(buffer);
         const docId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        const cleanTitle = file.name.replace(/\.pdf$/i, '').trim() || 'Untitled PDF';
+        const cleanTitle = sanitizeDocumentTitle(file.name);
 
         await saveDocument({
           id: docId,
@@ -2760,6 +2777,7 @@ export default function App() {
             imageBase64: rendered.imageBase64,
             mimeType: rendered.mimeType,
           }),
+          signal: AbortSignal.timeout(50_000),
         });
         const data = (await res.json().catch(() => ({}))) as {
           paragraphs?: string[];
@@ -2940,6 +2958,7 @@ export default function App() {
             pageNumber: currentPage,
             contextText,
           }),
+          signal: AbortSignal.timeout(50_000),
         });
         const data = (await res.json().catch(() => ({}))) as {
           answer?: string;

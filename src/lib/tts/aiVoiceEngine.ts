@@ -29,13 +29,29 @@ function hashText(input: string): string {
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {
-  const binary = atob(base64);
+  let binary: string;
+  try {
+    binary = atob(base64.trim());
+  } catch {
+    throw new Error('Received invalid audio encoding from neural voice service.');
+  }
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
   return new Blob([bytes], { type: mimeType });
+}
+
+function buildFetchTimeoutSignal(callerSignal?: AbortSignal, timeoutMs = 45_000): AbortSignal | undefined {
+  const timeoutSignal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  if (callerSignal && timeoutSignal && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([callerSignal, timeoutSignal]);
+  }
+  return callerSignal ?? timeoutSignal;
 }
 
 interface ExtendedAudioElement extends HTMLAudioElement {
@@ -98,7 +114,7 @@ export class GeminiNeuralVoiceEngine implements TTSProvider {
         voiceName: voiceId || 'Kore',
         style: stylePrompt,
       }),
-      signal,
+      signal: buildFetchTimeoutSignal(signal),
     });
 
     const data = (await response.json().catch(() => ({}))) as {

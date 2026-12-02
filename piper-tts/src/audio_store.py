@@ -128,6 +128,8 @@ class BoundedAudioStore:
             if self._spill_dir is not None:
                 self._spill_dir.mkdir(parents=True, exist_ok=True)
                 dest_path = (self._spill_dir / f"{clip_id}.wav").resolve()
+                if not dest_path.is_relative_to(self._spill_dir):
+                    raise ValueError("Invalid audio clip target path.")
                 if resolved_src != dest_path:
                     os.replace(resolved_src, dest_path)
             else:
@@ -165,6 +167,8 @@ class BoundedAudioStore:
                 raise ValueError("Generated WAV clip exceeds audio store capacity.")
             self._spill_dir.mkdir(parents=True, exist_ok=True)
             dest_path = (self._spill_dir / f"{clip_id}.wav").resolve()
+            if not dest_path.is_relative_to(self._spill_dir):
+                raise ValueError("Invalid audio clip target path.")
             with tempfile.NamedTemporaryFile(
                 mode="wb",
                 dir=str(self._spill_dir),

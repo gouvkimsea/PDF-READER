@@ -10,6 +10,12 @@ import {
 } from './serverSecurity';
 import { normalizeLoadedPreferences, sanitizeGenerationHistory } from './storage';
 import { loadCachedPiperVoices, sanitizePiperApiKey } from './tts/piperVoiceEngine';
+import {
+  hasPdfMagicHeader,
+  MAX_PDF_UPLOAD_BYTES,
+  sanitizeDocumentTitle,
+  validatePdfFileSelection,
+} from './pdfValidation';
 
 test('AiSlidingWindowRateLimiter enforces limits, returns Retry-After, and bounds buckets', () => {
   const limiter = new AiSlidingWindowRateLimiter(2, 10_000, 3);
@@ -137,4 +143,24 @@ test('sanitizePiperApiKey strips control chars and loadCachedPiperVoices validat
   } finally {
     g.window = prevWindow;
   }
+});
+
+test('pdfValidation validates PDF metadata, size limits, magic bytes, and titles', () => {
+  assert.equal(validatePdfFileSelection({ name: 'paper.pdf', type: 'application/pdf', size: 1024 }), null);
+  assert.ok(validatePdfFileSelection({ name: 'notes.txt', type: 'text/plain', size: 1024 }));
+  assert.ok(validatePdfFileSelection({ name: 'empty.pdf', type: 'application/pdf', size: 0 }));
+  assert.ok(
+    validatePdfFileSelection({
+      name: 'huge.pdf',
+      type: 'application/pdf',
+      size: MAX_PDF_UPLOAD_BYTES + 1,
+    })
+  );
+
+  assert.equal(hasPdfMagicHeader(new TextEncoder().encode('%PDF-1.7\n')), true);
+  assert.equal(hasPdfMagicHeader(new TextEncoder().encode('   \r\n%PDF-1.5')), true);
+  assert.equal(hasPdfMagicHeader(new TextEncoder().encode('<html>not pdf</html>')), false);
+
+  assert.equal(sanitizeDocumentTitle('  My\x00\nResearch   Paper.PDF '), 'My Research Paper');
+  assert.equal(sanitizeDocumentTitle('.pdf'), 'Untitled PDF');
 });
