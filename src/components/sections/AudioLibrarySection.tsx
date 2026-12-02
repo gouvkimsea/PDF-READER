@@ -25,6 +25,7 @@ import {
   loadAudioFolders,
   renameAudioFolder,
   sanitizeAudioFilename,
+  triggerBlobDownload,
   type AudioDateFilter,
 } from '../../lib/audioLibraryUtils';
 import {
@@ -219,14 +220,7 @@ export function AudioLibrarySection({
   const handleDownloadClip = (clip: CachedAudioClip) => {
     const filename =
       clip.displayName || buildDefaultAudioFilename(clip.sourceText, clip.voiceId, clip.createdAt);
-    const url = URL.createObjectURL(clip.blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = sanitizeAudioFilename(filename);
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    triggerBlobDownload(clip.blob, filename, '.wav');
   };
 
   const handleDeleteClip = async (cacheKey: string) => {

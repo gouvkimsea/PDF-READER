@@ -13,6 +13,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatClock } from '../../lib/formatUtils';
+import { triggerBlobDownload } from '../../lib/audioLibraryUtils';
 import {
   segmentMixedLanguageText,
   type MixedLanguageSegment,
@@ -569,12 +570,7 @@ export function TextToSpeechSection({
 
   const handleDownloadWav = () => {
     if (!generatedClip) return;
-    const link = document.createElement('a');
-    link.href = generatedClip.url;
-    link.download = `${generatedClip.voiceId}-speech.wav`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    triggerBlobDownload(generatedClip.blob, `${generatedClip.voiceId}-speech.wav`, '.wav');
   };
 
   const handleImportTextFile = async (e: React.ChangeEvent<HTMLInputElement>) => {

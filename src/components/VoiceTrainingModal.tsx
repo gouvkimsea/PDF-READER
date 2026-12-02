@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { triggerBlobDownload } from '../lib/audioLibraryUtils';
 import type { PiperVoiceOption, PiperVoiceValidationResult } from '../types';
 import type {
   PiperVoiceEngine,
@@ -86,6 +87,20 @@ export function VoiceTrainingModal({
   const [importVoiceId, setImportVoiceId] = useState('en_US-custom_gpu-medium');
   const [importOnnxFile, setImportOnnxFile] = useState<File | null>(null);
   const [importConfigFile, setImportConfigFile] = useState<File | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+  const previewUrlRef = useRef<string | null>(null);
+
+  const cleanupPreviewAudio = useCallback(() => {
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current.src = '';
+      previewAudioRef.current = null;
+    }
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
+  }, []);
 
   const loadWorkspace = useCallback(async () => {
     setErrorMessage(null);
@@ -111,8 +126,11 @@ export function VoiceTrainingModal({
   useEffect(() => {
     if (open) {
       void loadWorkspace();
+    } else {
+      cleanupPreviewAudio();
     }
-  }, [open, loadWorkspace]);
+    return cleanupPreviewAudio;
+  }, [open, loadWorkspace, cleanupPreviewAudio]);
 
   if (!open) return null;
 
@@ -214,12 +232,7 @@ export function VoiceTrainingModal({
     setErrorMessage(null);
     try {
       const blob = await piperEngine.downloadTrainingBundle(activeProject.project_id);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `${activeProject.project_id}-piper-bundle.zip`;
-      a.click();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `${activeProject.project_id}-piper-bundle.zip`, '.zip');
       setStatusMessage('Exported portable GPU fine-tuning dataset bundle (.zip).');
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : 'Failed to export training bundle.');
@@ -276,14 +289,26 @@ export function VoiceTrainingModal({
   const handlePreviewStaged = async (voiceId: string) => {
     setBusy(true);
     setErrorMessage(null);
+    cleanupPreviewAudio();
     try {
       const blob = await piperEngine.previewStagedTrainedVoice(voiceId, previewText, 1.0);
       const url = URL.createObjectURL(blob);
       const audio = new Audio(url);
-      audio.onended = () => URL.revokeObjectURL(url);
+      previewAudioRef.current = audio;
+      previewUrlRef.current = url;
+      const handleDone = () => {
+        if (previewUrlRef.current === url) {
+          cleanupPreviewAudio();
+        } else {
+          URL.revokeObjectURL(url);
+        }
+      };
+      audio.onended = handleDone;
+      audio.onerror = handleDone;
       await audio.play();
       setStatusMessage(`Playing pre-activation preview of '${voiceId}'.`);
     } catch (err) {
+      cleanupPreviewAudio();
       setErrorMessage(err instanceof Error ? err.message : 'Staged voice preview failed.');
     } finally {
       setBusy(false);

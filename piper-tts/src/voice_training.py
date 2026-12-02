@@ -539,18 +539,22 @@ class VoiceTrainingManager:
         return json.loads(meta_path.read_text(encoding="utf-8"))
 
     @staticmethod
-    def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
+    def _atomic_write_text(target_path: Path, content: str) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
             dir=str(target_path.parent),
             prefix=f".{target_path.stem}.",
-            suffix=".tmp.json",
+            suffix=".tmp",
             delete=False,
         ) as tmp:
-            tmp.write(json.dumps(payload, indent=2))
+            tmp.write(content)
             tmp_path = Path(tmp.name)
         os.replace(tmp_path, target_path)
+
+    @classmethod
+    def _atomic_write_json(cls, target_path: Path, payload: dict[str, Any]) -> None:
+        cls._atomic_write_text(target_path, json.dumps(payload, indent=2))
 
     def _write_project_meta(self, project_id: str, meta: dict[str, Any]) -> None:
         pdir = self._project_dir(project_id)
@@ -816,8 +820,9 @@ class VoiceTrainingManager:
             buf = io.StringIO()
             writer = csv.writer(buf, delimiter="|", lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
             for item in items:
-                writer.writerow([item["clip_id"], item["transcript"]])
-            path.write_text(buf.getvalue(), encoding="utf-8")
+                clean_transcript = re.sub(r"[\r\n\x00]+", " ", str(item["transcript"])).strip()
+                writer.writerow([item["clip_id"], clean_transcript])
+            self._atomic_write_text(path, buf.getvalue())
 
         _write_csv(pdir / "metadata_train.csv", train_items)
         _write_csv(pdir / "metadata_val.csv", val_items)

@@ -16,12 +16,43 @@ function stripUnsafeFilenameChars(raw: string): string {
   return raw.replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-export function sanitizeAudioFilename(rawName: string, fallback = 'piper-speech.wav'): string {
+/**
+ * Sanitizes a user- or model-derived filename and ensures a safe extension suffix.
+ */
+export function sanitizeDownloadFilename(
+  rawName: string,
+  defaultExtension = '.wav',
+  fallback = 'download'
+): string {
+  const ext = defaultExtension.startsWith('.') ? defaultExtension : `.${defaultExtension}`;
   const cleaned = stripUnsafeFilenameChars(rawName);
-  if (!cleaned) {
-    return fallback.toLowerCase().endsWith('.wav') ? fallback : `${fallback}.wav`;
+  const base = cleaned || stripUnsafeFilenameChars(fallback) || 'download';
+  return base.toLowerCase().endsWith(ext.toLowerCase()) ? base : `${base}${ext}`;
+}
+
+export function sanitizeAudioFilename(rawName: string, fallback = 'piper-speech.wav'): string {
+  return sanitizeDownloadFilename(rawName, '.wav', fallback);
+}
+
+/**
+ * Triggers a browser file download from a Blob with sanitized filename and immediate URL cleanup.
+ */
+export function triggerBlobDownload(
+  blob: Blob,
+  filename: string,
+  defaultExtension = '.wav'
+): void {
+  const url = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = sanitizeDownloadFilename(filename, defaultExtension);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(url);
   }
-  return cleaned.toLowerCase().endsWith('.wav') ? cleaned : `${cleaned}.wav`;
 }
 
 export function buildDefaultAudioFilename(

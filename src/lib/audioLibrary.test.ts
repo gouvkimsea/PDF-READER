@@ -10,6 +10,7 @@ import {
   parseWavDurationFromBytes,
   renameAudioFolder,
   sanitizeAudioFilename,
+  sanitizeDownloadFilename,
   type FilterableAudioItem,
 } from './audioLibraryUtils';
 
@@ -17,6 +18,8 @@ test('audio filename sanitization & WAV duration byte parsing', () => {
   assert.equal(sanitizeAudioFilename('My Recording: Test?'), 'My Recording Test .wav'.replace(' .wav', '.wav'));
   assert.equal(sanitizeAudioFilename('intro-note.wav'), 'intro-note.wav');
   assert.equal(sanitizeAudioFilename('   ', 'fallback-clip'), 'fallback-clip.wav');
+  assert.equal(sanitizeDownloadFilename('../bad:name/bundle', '.zip', 'export'), '.. bad name bundle.zip');
+  assert.equal(sanitizeDownloadFilename('bundle.ZIP', '.zip'), 'bundle.ZIP');
 
   const generated = buildDefaultAudioFilename('Welcome to Piper Studio!', 'en_US-lessac-medium', Date.UTC(2026, 10, 28));
   assert.ok(generated.startsWith('welcome-to-piper-studio-20261128'));
