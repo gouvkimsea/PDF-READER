@@ -1,4 +1,5 @@
 import type { NormalizedRect, ReadingQueueEntry, SentenceItem } from '../../types';
+import { fnv1aHash32 } from '../formatUtils';
 import type { AudioAlignmentMetadata, VerifiedWordAlignment } from './types';
 
 export type SegmentSyncStatus =
@@ -69,12 +70,7 @@ export interface MeasuredTimingSummary {
 }
 
 function stableTextHash(input: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
+  return fnv1aHash32(input).toString(16).padStart(8, '0');
 }
 
 /**

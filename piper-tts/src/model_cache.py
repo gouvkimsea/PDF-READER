@@ -210,6 +210,8 @@ def _iter_pb_fields(buf: bytes) -> Iterator[tuple[int, int, int, int, bytes | in
             pos += 8
         elif wire_type == 2:
             length, pos = _pb_decoder._DecodeVarint(buf, pos)
+            if length < 0 or pos + length > end:
+                raise ValueError("Truncated protobuf length-delimited field")
             val = buf[pos : pos + length]
             pos += length
         elif wire_type == 5:

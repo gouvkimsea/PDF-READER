@@ -13,6 +13,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
+import { isValidVoiceModelId } from '../../lib/formatUtils';
 import type {
   PiperVoiceCatalogItem,
   PiperVoiceOption,
@@ -394,8 +395,9 @@ export function VoiceLibrarySection({
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (!customVoiceId.trim()) return;
-                onInstallVoice(customVoiceId.trim(), false);
+                const cleanedId = customVoiceId.trim();
+                if (!isValidVoiceModelId(cleanedId)) return;
+                onInstallVoice(cleanedId, false);
                 setCustomVoiceId('');
               }}
               className="flex flex-1 flex-wrap items-center gap-2"
@@ -403,6 +405,7 @@ export function VoiceLibrarySection({
               <input
                 type="text"
                 value={customVoiceId}
+                maxLength={80}
                 onChange={(e) => setCustomVoiceId(e.target.value)}
                 placeholder="Install any Piper model ID (e.g. en_GB-alba-medium)"
                 aria-label="Custom Piper voice model ID"
@@ -410,7 +413,7 @@ export function VoiceLibrarySection({
               />
               <button
                 type="submit"
-                disabled={!customVoiceId.trim() || installingVoiceId !== null}
+                disabled={!isValidVoiceModelId(customVoiceId) || installingVoiceId !== null}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-45 dark:bg-white dark:text-slate-950"
               >
                 <Download className="h-3.5 w-3.5" />

@@ -1,4 +1,5 @@
 import type { NarrationStyleId } from '../../types';
+import { fnv1aHash32 } from '../formatUtils';
 import { getCachedAudio, putCachedAudio } from '../storage';
 import { buildNaturalSpeechMap, mapSpokenRangeToOriginal } from '../textNormalization';
 import { getNarrationStylePrompt } from '../voiceUtils';
@@ -20,12 +21,7 @@ import {
 } from './wordSync';
 
 function hashText(input: string): string {
-  let hash = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return (hash >>> 0).toString(36);
+  return fnv1aHash32(input).toString(36);
 }
 
 function base64ToBlob(base64: string, mimeType: string): Blob {

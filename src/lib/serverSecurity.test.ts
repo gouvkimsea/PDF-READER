@@ -16,6 +16,7 @@ import {
   sanitizeDocumentTitle,
   validatePdfFileSelection,
 } from './pdfValidation';
+import { fnv1aHash32, isValidVoiceModelId } from './formatUtils';
 
 test('AiSlidingWindowRateLimiter enforces limits, returns Retry-After, and bounds buckets', () => {
   const limiter = new AiSlidingWindowRateLimiter(2, 10_000, 3);
@@ -163,4 +164,11 @@ test('pdfValidation validates PDF metadata, size limits, magic bytes, and titles
 
   assert.equal(sanitizeDocumentTitle('  My\x00\nResearch   Paper.PDF '), 'My Research Paper');
   assert.equal(sanitizeDocumentTitle('.pdf'), 'Untitled PDF');
+});
+
+test('fnv1aHash32 and isValidVoiceModelId behave deterministically and safely', () => {
+  assert.equal(fnv1aHash32('hello').toString(16).padStart(8, '0'), '4f9f2cab');
+  assert.equal(isValidVoiceModelId('en_GB-alba-medium'), true);
+  assert.equal(isValidVoiceModelId('../bad/voice'), false);
+  assert.equal(isValidVoiceModelId('a b'), false);
 });
