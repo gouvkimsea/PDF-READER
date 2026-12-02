@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  AiSlidingWindowRateLimiter,
+  MAX_ASSISTANT_QUESTION_CHARS,
+  MAX_ASSISTANT_TITLE_CHARS,
+  parseOcrParagraphsResponse,
+  sanitizeAssistantInput,
+  validateOcrImageBase64,
+} from './serverSecurity';
+import { normalizeLoadedPreferences, sanitizeGenerationHistory } from './storage';
+import { loadCachedPiperVoices, sanitizePiperApiKey } from './tts/piperVoiceEngine';
+
+test('AiSlidingWindowRateLimiter enforces limits, returns Retry-After, and bounds buckets', () => {
+  const limiter = new AiSlidingWindowRateLimiter(2, 10_000, 3);
+  const t0 = 1_000_000;
+
+  assert.deepEqual(limiter.consume('ip-a', t0), {
+    allowed: true,
+    remaining: 1,
+    retryAfterSeconds: 0,
+  });
+  assert.deepEqual(limiter.consume('ip-a', t0 + 100), {
+    allowed: true,
+    remaining: 0,
+    retryAfterSeconds: 0,
+  });
+
+  const blocked = limiter.consume('ip-a', t0 + 200);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.remaining, 0);
+  assert.equal(blocked.retryAfterSeconds, 10);
+
+  // Evicts stale/oldest buckets when exceeding maxBuckets
+  limiter.consume('ip-b', t0 + 300);
+  limiter.consume('ip-c', t0 + 400);
+  limiter.consume('ip-d', t0 + 500);
+  assert.equal(limiter.bucketCount, 3);
+
+  // Expired window allows requests again
+  assert.equal(limiter.consume('ip-a', t0 + 10_500).allowed, true);
+});
+
+test('validateOcrImageBase64 rejects malformed strings and accepts padded base64', () => {
+  const validPayload = Buffer.from('fake-png-image-payload-for-ocr-testing').toString('base64');
+  assert.equal(validateOcrImageBase64(`  ${validPayload}\n`), validPayload);
+  assert.equal(validateOcrImageBase64('short'), null);
+  assert.equal(validateOcrImageBase64('not-valid-base64!!!'.repeat(4)), null);
+  assert.equal(validateOcrImageBase64(validPayload.slice(0, -1)), null);
+  assert.equal(validateOcrImageBase64(12345), null);
+});
+
+test('sanitizeAssistantInput strips control characters and clamps lengths', () => {
+  assert.equal(sanitizeAssistantInput({ question: '   ' }), null);
+
+  const sanitized = sanitizeAssistantInput({
+    question: 'q'.repeat(MAX_ASSISTANT_QUESTION_CHARS + 200),
+    documentTitle: `Report\x00\x07\nTitle ${'x'.repeat(300)}`,
+    contextText: 'abc',
+    pageNumber: 3.9,
+  });
+  assert.ok(sanitized);
+  assert.equal(sanitized.question.length, MAX_ASSISTANT_QUESTION_CHARS);
+  assert.equal(sanitized.documentTitle.length, MAX_ASSISTANT_TITLE_CHARS);
+  assert.equal(/[\u0000-\u001F]/.test(sanitized.documentTitle), false);
+  assert.equal(sanitized.pageNumber, 3);
+});
+
+test('parseOcrParagraphsResponse safely extracts non-empty strings', () => {
+  assert.deepEqual(parseOcrParagraphsResponse('{"paragraphs":["  One  ", "", 42]}'), ['One', '42']);
+  assert.deepEqual(parseOcrParagraphsResponse('{"paragraphs":"bad"}'), []);
+});
+
+test('normalizeLoadedPreferences and sanitizeGenerationHistory reject malformed storage payloads', () => {
+  const fromArray = normalizeLoadedPreferences(['bad', 'array']);
+  assert.equal(fromArray.ttsProvider, 'piper');
+  assert.equal(fromArray.theme, 'light');
+
+  const clamped = normalizeLoadedPreferences({
+    theme: 'invalid',
+    speed: 99,
+    volume: -2,
+    pitch: Number.NaN,
+    ttsProvider: 'gemini',
+    userChosenProvider: 'false',
+    allowExternalTtsProviders: 'false',
+    spokenContent: ['not-an-object'],
+  });
+  assert.equal(clamped.theme, 'light');
+  assert.equal(clamped.speed, 3.0);
+  assert.equal(clamped.volume, 0.0);
+  assert.equal(clamped.pitch, 0.98);
+  assert.equal(clamped.userChosenProvider, false);
+  assert.equal(clamped.allowExternalTtsProviders, false);
+  assert.equal(clamped.ttsProvider, 'piper');
+  assert.equal(clamped.spokenContent.includeBody, true);
+
+  const history = sanitizeGenerationHistory([
+    null,
+    { id: '', createdAt: 10 },
+    {
+      id: 'entry-1',
+      createdAt: 1700000000000,
+      source: 'reader',
+      provider: 'bogus',
+      speed: 9,
+      durationSec: 2.5,
+      synthMs: 120,
+      rtf: 0.2,
+      cached: 1,
+      alignmentMode: 'piper-phoneme-duration',
+      status: 'completed',
+    },
+  ]);
+  assert.equal(history.length, 1);
+  assert.equal(history[0].provider, 'piper');
+  assert.equal(history[0].speed, 3.0);
+  assert.equal(history[0].cached, true);
+});
+
+test('sanitizePiperApiKey strips control chars and loadCachedPiperVoices validates entries', () => {
+  assert.equal(sanitizePiperApiKey("  my-key\r\nX-Injected: bad\x00 "), 'my-keyX-Injected: bad');
+
+  const g = globalThis as { window?: unknown };
+  const prevWindow = g.window;
+  try {
+    g.window = {
+      localStorage: {
+        getItem: () => JSON.stringify(['bad', null, { id: '' }, { id: 'en_US-lessac-medium', sample_rate: 22050 }]),
+        setItem: () => {},
+        removeItem: () => {},
+      },
+    };
+    const voices = loadCachedPiperVoices();
+    assert.equal(voices.length, 1);
+    assert.equal(voices[0].id, 'en_US-lessac-medium');
+  } finally {
+    g.window = prevWindow;
+  }
+});

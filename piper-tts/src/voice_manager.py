@@ -460,6 +460,8 @@ def remove_voice_model(
     base_dir = Path(models_dir).resolve()
     onnx_path = (base_dir / f"{cleaned}.onnx").resolve()
     cfg_path = (base_dir / f"{cleaned}.onnx.json").resolve()
+    if not onnx_path.is_relative_to(base_dir) or not cfg_path.is_relative_to(base_dir):
+        raise TTSInputError("Invalid voice model path.")
 
     if not onnx_path.is_file() and not cfg_path.is_file():
         raise TTSModelNotFoundError(f"Voice model '{cleaned}' is not installed locally.")
@@ -547,10 +549,19 @@ def list_voice_catalog(
     remote_loaded = False
     if include_remote:
         try:
+            from urllib.parse import urlparse
             from urllib.request import urlopen
 
+            parsed_url = urlparse(VOICES_JSON)
+            if parsed_url.scheme.lower() != "https":
+                raise ValueError(f"Unsupported catalog URL scheme: {parsed_url.scheme or 'none'}")
+
+            max_catalog_bytes = 16 * 1024 * 1024
             with urlopen(VOICES_JSON, timeout=5.0) as resp:
-                remote_dict = json.load(resp)
+                raw_payload = resp.read(max_catalog_bytes + 1)
+            if len(raw_payload) > max_catalog_bytes:
+                raise ValueError("Remote voice catalog exceeded maximum allowed size.")
+            remote_dict = json.loads(raw_payload.decode("utf-8"))
             if isinstance(remote_dict, dict):
                 remote_loaded = True
                 for vid, meta in sorted(remote_dict.items()):

@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import onnxruntime as ort
-from fastapi import FastAPI, HTTPException, Request, status
+from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 try:
@@ -298,6 +299,39 @@ class MaxBodySizeMiddleware:
                 ).model_dump(),
             )
             await response(scope, receive, send)
+
+
+class SecurityHeadersMiddleware:
+    """Attach standard browser hardening headers to every HTTP response."""
+
+    _BASE_HEADERS = (
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "DENY"),
+        ("Referrer-Policy", "no-referrer"),
+        ("Permissions-Policy", "camera=(), microphone=(), geolocation=()"),
+    )
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+
+        async def send_with_security_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                for key, value in self._BASE_HEADERS:
+                    if key not in headers:
+                        headers[key] = value
+                if path.startswith("/api/") and "cache-control" not in headers:
+                    headers["Cache-Control"] = "no-store"
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
 
 
 def _sanitize_error_detail(message: str, fallback: str) -> str:
@@ -626,6 +660,7 @@ def create_app(
     app.add_middleware(RateLimitMiddleware, limiter=platform_rate_limiter)
     if resolved_api_keys:
         app.add_middleware(ApiKeyAuthMiddleware, api_keys=resolved_api_keys)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_get_cors_origins(),
@@ -1581,7 +1616,7 @@ def create_app(
         tags=["Background Jobs"],
         summary="List recent and active background TTS generation jobs",
     )
-    async def list_tts_jobs(limit: int = 25) -> dict[str, Any]:
+    async def list_tts_jobs(limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
         records = job_manager.list_jobs(limit=limit)
         items = [_to_job_response(rec).model_dump() for rec in records]
         return {"count": len(items), "jobs": items}

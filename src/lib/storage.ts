@@ -106,27 +106,124 @@ function reqToPromise<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function normalizeLoadedPreferences(parsed: Partial<UserPreferences>): UserPreferences {
-  const allowExternal = Boolean(parsed.allowExternalTtsProviders);
-  let provider = parsed.ttsProvider ?? DEFAULT_PREFERENCES.ttsProvider;
+const VALID_TTS_PROVIDERS = ['browser', 'piper', 'gemini'] as const;
+const VALID_NARRATION_STYLES = ['audiobook', 'conversational', 'documentary', 'academic'] as const;
+const VALID_VOICE_GENDERS = ['all', 'female', 'male'] as const;
+
+function asPlainRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function clampFiniteNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+function pickAllowedValue<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  fallback: T
+): T {
+  return typeof value === 'string' && (allowed as readonly string[]).includes(value)
+    ? (value as T)
+    : fallback;
+}
+
+export function normalizeLoadedPreferences(rawParsed: unknown): UserPreferences {
+  const parsed = asPlainRecord(rawParsed);
+  if (!parsed) {
+    return {
+      ...DEFAULT_PREFERENCES,
+      spokenContent: { ...DEFAULT_SPOKEN_CONTENT_PREFERENCES },
+    };
+  }
+
+  const allowExternal = parsed.allowExternalTtsProviders === true;
+  const userChosenProvider = parsed.userChosenProvider === true;
+  let provider = pickAllowedValue(
+    parsed.ttsProvider,
+    VALID_TTS_PROVIDERS,
+    DEFAULT_PREFERENCES.ttsProvider
+  );
   // Always make local Piper the automatic default unless the user explicitly chose another local/allowed provider.
-  if (!parsed.userChosenProvider) {
+  if (!userChosenProvider) {
     provider = 'piper';
   }
   if (!allowExternal && provider === 'gemini') {
     provider = 'piper';
   }
+
+  const rawSpoken = asPlainRecord(parsed.spokenContent);
+
   return {
-    ...DEFAULT_PREFERENCES,
-    ...parsed,
-    allowExternalTtsProviders: allowExternal,
+    theme: parsed.theme === 'dark' ? 'dark' : 'light',
+    speed: clampFiniteNumber(parsed.speed, 0.25, 3.0, DEFAULT_PREFERENCES.speed),
+    volume: clampFiniteNumber(parsed.volume, 0.0, 1.0, DEFAULT_PREFERENCES.volume),
+    pitch: clampFiniteNumber(parsed.pitch, 0.5, 2.0, DEFAULT_PREFERENCES.pitch),
     ttsProvider: provider,
+    userChosenProvider,
+    allowExternalTtsProviders: allowExternal,
+    narrationStyle: pickAllowedValue(
+      parsed.narrationStyle,
+      VALID_NARRATION_STYLES,
+      DEFAULT_PREFERENCES.narrationStyle
+    ),
+    selectedBrowserVoiceURI:
+      typeof parsed.selectedBrowserVoiceURI === 'string'
+        ? parsed.selectedBrowserVoiceURI.slice(0, 240)
+        : DEFAULT_PREFERENCES.selectedBrowserVoiceURI,
+    selectedPiperVoice:
+      typeof parsed.selectedPiperVoice === 'string' && parsed.selectedPiperVoice.trim()
+        ? parsed.selectedPiperVoice.trim().slice(0, 120)
+        : DEFAULT_PREFERENCES.selectedPiperVoice,
+    selectedAiVoice:
+      typeof parsed.selectedAiVoice === 'string' && parsed.selectedAiVoice.trim()
+        ? parsed.selectedAiVoice.trim().slice(0, 64)
+        : DEFAULT_PREFERENCES.selectedAiVoice,
+    languageFilter:
+      typeof parsed.languageFilter === 'string' && parsed.languageFilter.trim()
+        ? parsed.languageFilter.trim().slice(0, 32)
+        : DEFAULT_PREFERENCES.languageFilter,
+    genderFilter: pickAllowedValue(
+      parsed.genderFilter,
+      VALID_VOICE_GENDERS,
+      DEFAULT_PREFERENCES.genderFilter
+    ),
     voiceSelectionMode: parsed.voiceSelectionMode === 'manual' ? 'manual' : 'auto',
     autoPageNavigation:
       typeof parsed.autoPageNavigation === 'boolean' ? parsed.autoPageNavigation : true,
     spokenContent: {
-      ...DEFAULT_SPOKEN_CONTENT_PREFERENCES,
-      ...(parsed.spokenContent ?? {}),
+      includeHeadings:
+        typeof rawSpoken?.includeHeadings === 'boolean'
+          ? rawSpoken.includeHeadings
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.includeHeadings,
+      includeBody:
+        typeof rawSpoken?.includeBody === 'boolean'
+          ? rawSpoken.includeBody
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.includeBody,
+      includeTables:
+        typeof rawSpoken?.includeTables === 'boolean'
+          ? rawSpoken.includeTables
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.includeTables,
+      includeFootnotes:
+        typeof rawSpoken?.includeFootnotes === 'boolean'
+          ? rawSpoken.includeFootnotes
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.includeFootnotes,
+      includeHeadersFooters:
+        typeof rawSpoken?.includeHeadersFooters === 'boolean'
+          ? rawSpoken.includeHeadersFooters
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.includeHeadersFooters,
+      mathExpressions:
+        typeof rawSpoken?.mathExpressions === 'boolean'
+          ? rawSpoken.mathExpressions
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.mathExpressions,
+      abbreviations:
+        typeof rawSpoken?.abbreviations === 'boolean'
+          ? rawSpoken.abbreviations
+          : DEFAULT_SPOKEN_CONTENT_PREFERENCES.abbreviations,
     },
   };
 }
@@ -134,11 +231,11 @@ function normalizeLoadedPreferences(parsed: Partial<UserPreferences>): UserPrefe
 export function loadPreferences(): UserPreferences {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
-    if (!raw) return { ...DEFAULT_PREFERENCES };
-    const parsed = JSON.parse(raw) as Partial<UserPreferences>;
+    if (!raw) return { ...DEFAULT_PREFERENCES, spokenContent: { ...DEFAULT_SPOKEN_CONTENT_PREFERENCES } };
+    const parsed: unknown = JSON.parse(raw);
     return normalizeLoadedPreferences(parsed);
   } catch {
-    return { ...DEFAULT_PREFERENCES };
+    return { ...DEFAULT_PREFERENCES, spokenContent: { ...DEFAULT_SPOKEN_CONTENT_PREFERENCES } };
   }
 }
 
@@ -880,15 +977,70 @@ export async function getCachedAudioByKeyRaw(cacheKey: string): Promise<CachedAu
 const HISTORY_STORAGE_KEY = 'smartpdf_generation_history_v1';
 const MAX_HISTORY_ENTRIES = 250;
 
+/**
+ * Validates and bounds untrusted parsed generation history items from localStorage.
+ */
+export function sanitizeGenerationHistory(
+  rawParsed: unknown
+): import('../types').GenerationHistoryEntry[] {
+  if (!Array.isArray(rawParsed)) {
+    return [];
+  }
+  const results: import('../types').GenerationHistoryEntry[] = [];
+  for (const item of rawParsed) {
+    const rec = asPlainRecord(item);
+    if (!rec || typeof rec.id !== 'string' || !rec.id.trim()) {
+      continue;
+    }
+    const createdAt = clampFiniteNumber(rec.createdAt, 0, Number.MAX_SAFE_INTEGER, 0);
+    if (createdAt <= 0) {
+      continue;
+    }
+    results.push({
+      id: rec.id.trim().slice(0, 128),
+      createdAt,
+      source: rec.source === 'reader' ? 'reader' : 'tts',
+      ...(typeof rec.documentTitle === 'string' && rec.documentTitle.trim()
+        ? { documentTitle: rec.documentTitle.slice(0, 200) }
+        : {}),
+      ...(typeof rec.pageNumber === 'number' &&
+      Number.isFinite(rec.pageNumber) &&
+      rec.pageNumber >= 1
+        ? { pageNumber: Math.floor(rec.pageNumber) }
+        : {}),
+      inputText: typeof rec.inputText === 'string' ? rec.inputText : '',
+      spokenText: typeof rec.spokenText === 'string' ? rec.spokenText : '',
+      voiceId: typeof rec.voiceId === 'string' && rec.voiceId ? rec.voiceId.slice(0, 120) : 'en_US-lessac-medium',
+      provider: pickAllowedValue(rec.provider, VALID_TTS_PROVIDERS, 'piper'),
+      speed: clampFiniteNumber(rec.speed, 0.25, 3.0, 1.0),
+      durationSec: clampFiniteNumber(rec.durationSec, 0, 86_400, 0),
+      synthMs: clampFiniteNumber(rec.synthMs, 0, 600_000, 0),
+      rtf: clampFiniteNumber(rec.rtf, 0, 1_000, 0),
+      cached: Boolean(rec.cached),
+      alignmentMode:
+        rec.alignmentMode === 'piper-phoneme-duration' ? 'piper-phoneme-duration' : 'sentence-only',
+      status: rec.status === 'error' ? 'error' : 'completed',
+      ...(typeof rec.errorMessage === 'string' && rec.errorMessage
+        ? { errorMessage: rec.errorMessage.slice(0, 400) }
+        : {}),
+      ...(typeof rec.cacheKey === 'string' && rec.cacheKey
+        ? { cacheKey: rec.cacheKey.slice(0, 160) }
+        : {}),
+    });
+    if (results.length >= MAX_HISTORY_ENTRIES) {
+      break;
+    }
+  }
+  return results;
+}
+
 export function loadGenerationHistory(): import('../types').GenerationHistoryEntry[] {
   try {
     if (typeof localStorage === 'undefined') return [];
     const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? (parsed as import('../types').GenerationHistoryEntry[])
-      : [];
+    const parsed: unknown = JSON.parse(raw);
+    return sanitizeGenerationHistory(parsed);
   } catch {
     return [];
   }

@@ -254,15 +254,23 @@ export interface PiperHealthStatus {
 const CACHED_PIPER_VOICES_KEY = 'smartpdf_cached_piper_voices_v1';
 const PIPER_API_KEY_STORAGE_KEY = 'smartpdf_piper_api_key_v1';
 
+/**
+ * Strips HTTP-header-unsafe control characters and trims surrounding whitespace.
+ */
+export function sanitizePiperApiKey(rawKey: string): string {
+  return rawKey.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 512);
+}
+
 export function loadPiperApiKey(): string {
   const envVal =
     (typeof import.meta !== 'undefined' &&
       (import.meta as { env?: Record<string, string | undefined> }).env?.VITE_PIPER_API_KEY) ||
     '';
-  if (envVal && envVal.trim()) return envVal.trim();
+  const cleanEnv = envVal ? sanitizePiperApiKey(envVal) : '';
+  if (cleanEnv) return cleanEnv;
   if (typeof window === 'undefined' || !window.localStorage) return '';
   try {
-    return (window.localStorage.getItem(PIPER_API_KEY_STORAGE_KEY) || '').trim();
+    return sanitizePiperApiKey(window.localStorage.getItem(PIPER_API_KEY_STORAGE_KEY) || '');
   } catch {
     return '';
   }
@@ -271,7 +279,7 @@ export function loadPiperApiKey(): string {
 export function savePiperApiKey(apiKey: string): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
   try {
-    const clean = apiKey.trim();
+    const clean = sanitizePiperApiKey(apiKey);
     if (clean) {
       window.localStorage.setItem(PIPER_API_KEY_STORAGE_KEY, clean);
     } else {
@@ -287,8 +295,16 @@ export function loadCachedPiperVoices(): PiperVoiceOption[] {
   try {
     const raw = window.localStorage.getItem(CACHED_PIPER_VOICES_KEY);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PiperVoiceOption[]) : [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is PiperVoiceOption =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        !Array.isArray(item) &&
+        typeof (item as { id?: unknown }).id === 'string' &&
+        (item as { id: string }).id.trim().length > 0
+    );
   } catch {
     return [];
   }
@@ -459,7 +475,7 @@ export class PiperVoiceEngine implements TTSProvider {
 
   constructor(options: PiperEngineOptions = {}) {
     this.baseUrl = (options.baseUrl ?? getDefaultPiperBaseUrl()).replace(/\/$/, '');
-    this.apiKey = (options.apiKey ?? loadPiperApiKey()).trim();
+    this.apiKey = sanitizePiperApiKey(options.apiKey ?? loadPiperApiKey());
     this.rawFetchFn = options.fetchImpl ?? ((...args) => fetch(...args));
     this.fetchFn = (input, init) => {
       if (!this.apiKey) return this.rawFetchFn(input, init);
@@ -509,7 +525,7 @@ export class PiperVoiceEngine implements TTSProvider {
   }
 
   setApiKey(apiKey: string, persist = true): void {
-    this.apiKey = apiKey.trim();
+    this.apiKey = sanitizePiperApiKey(apiKey);
     if (persist) {
       savePiperApiKey(this.apiKey);
     }

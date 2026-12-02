@@ -153,6 +153,31 @@ class TestPiperDeveloperPlatform(unittest.TestCase):
             wav_bytes, _ = sdk.synthesize("Hello SDK test.")
             self.assertGreater(len(wav_bytes), 44)
 
+    def test_security_headers_applied_across_responses(self) -> None:
+        with TestClient(self.app) as client:
+            health = client.get("/api/health")
+            self.assertEqual(health.status_code, 200)
+            self.assertEqual(health.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(health.headers.get("x-frame-options"), "DENY")
+            self.assertEqual(health.headers.get("referrer-policy"), "no-referrer")
+            self.assertEqual(health.headers.get("cache-control"), "no-store")
+
+            unauth = client.get("/api/voices")
+            self.assertEqual(unauth.status_code, 401)
+            self.assertEqual(unauth.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(unauth.headers.get("cache-control"), "no-store")
+
+            docs = client.get("/docs")
+            self.assertEqual(docs.status_code, 200)
+            self.assertEqual(docs.headers.get("x-content-type-options"), "nosniff")
+            self.assertEqual(docs.headers.get("x-frame-options"), "DENY")
+
+            bad_limit = client.get(
+                "/api/tts/jobs?limit=9999",
+                headers={"X-API-Key": "secret-key-1"},
+            )
+            self.assertEqual(bad_limit.status_code, 422)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

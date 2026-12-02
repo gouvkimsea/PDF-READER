@@ -538,20 +538,23 @@ class VoiceTrainingManager:
             raise TTSModelNotFoundError(f"Training project '{project_id}' was not found.")
         return json.loads(meta_path.read_text(encoding="utf-8"))
 
-    def _write_project_meta(self, project_id: str, meta: dict[str, Any]) -> None:
-        pdir = self._project_dir(project_id)
-        meta_path = pdir / "project.json"
+    @staticmethod
+    def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
         with tempfile.NamedTemporaryFile(
             mode="w",
             encoding="utf-8",
-            dir=str(pdir),
-            prefix=".project.",
+            dir=str(target_path.parent),
+            prefix=f".{target_path.stem}.",
             suffix=".tmp.json",
             delete=False,
         ) as tmp:
-            tmp.write(json.dumps(meta, indent=2))
+            tmp.write(json.dumps(payload, indent=2))
             tmp_path = Path(tmp.name)
-        os.replace(tmp_path, meta_path)
+        os.replace(tmp_path, target_path)
+
+    def _write_project_meta(self, project_id: str, meta: dict[str, Any]) -> None:
+        pdir = self._project_dir(project_id)
+        self._atomic_write_json(pdir / "project.json", meta)
 
     def create_project(
         self,
@@ -652,10 +655,7 @@ class VoiceTrainingManager:
             license_verified_confirmed=license_verified_confirmed,
         )
         pdir = self._project_dir(project_id)
-        (pdir / "consent_and_license.json").write_text(
-            json.dumps(consent_record, indent=2),
-            encoding="utf-8",
-        )
+        self._atomic_write_json(pdir / "consent_and_license.json", consent_record)
         meta["consent"] = consent_record
         meta["speaker_name"] = consent_record["speaker_name"]
         self._write_project_meta(project_id, meta)
@@ -1012,6 +1012,20 @@ class VoiceTrainingManager:
                 continue
         return results
 
+    def _staged_voice_paths(self, voice_id: str) -> tuple[str, Path, Path]:
+        """Resolve validated staged ONNX and config paths confined to `self.staged_dir`."""
+        clean_id = validate_voice_id_format(voice_id)
+        onnx_path = (self.staged_dir / f"{clean_id}.onnx").resolve()
+        cfg_path = (self.staged_dir / f"{clean_id}.onnx.json").resolve()
+        if (
+            not onnx_path.is_relative_to(self.staged_dir)
+            or not cfg_path.is_relative_to(self.staged_dir)
+        ):
+            raise TTSInputError("Invalid staged voice path.")
+        if not onnx_path.is_file() or not cfg_path.is_file():
+            raise TTSModelNotFoundError(f"Staged trained voice '{clean_id}' not found.")
+        return clean_id, onnx_path, cfg_path
+
     def preview_staged_voice(
         self,
         voice_id: str,
@@ -1019,11 +1033,7 @@ class VoiceTrainingManager:
         speed: float = 1.0,
     ) -> tuple[bytes, int, float]:
         """Synthesize test WAV audio from a staged trained model BEFORE activating it into live voices."""
-        clean_id = validate_voice_id_format(voice_id)
-        onnx_path = (self.staged_dir / f"{clean_id}.onnx").resolve()
-        cfg_path = (self.staged_dir / f"{clean_id}.onnx.json").resolve()
-        if not onnx_path.is_file() or not cfg_path.is_file():
-            raise TTSModelNotFoundError(f"Staged trained voice '{clean_id}' not found.")
+        _clean_id, onnx_path, cfg_path = self._staged_voice_paths(voice_id)
 
         local_cache = VoiceModelCache(max_cached_models=1)
         try:
@@ -1039,11 +1049,7 @@ class VoiceTrainingManager:
 
     def activate_staged_voice(self, voice_id: str) -> dict[str, Any]:
         """Promote a tested staged trained voice into the live local `models_dir`."""
-        clean_id = validate_voice_id_format(voice_id)
-        onnx_src = (self.staged_dir / f"{clean_id}.onnx").resolve()
-        cfg_src = (self.staged_dir / f"{clean_id}.onnx.json").resolve()
-        if not onnx_src.is_file() or not cfg_src.is_file():
-            raise TTSModelNotFoundError(f"Staged trained voice '{clean_id}' not found.")
+        clean_id, onnx_src, cfg_src = self._staged_voice_paths(voice_id)
 
         report = validate_voice_files(self.staged_dir, clean_id, check_session=True)
         if not report.valid:

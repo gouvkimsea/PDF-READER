@@ -12,11 +12,12 @@ export interface FilterableAudioItem {
   createdAt: number;
 }
 
+function stripUnsafeFilenameChars(raw: string): string {
+  return raw.replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
 export function sanitizeAudioFilename(rawName: string, fallback = 'piper-speech.wav'): string {
-  const cleaned = rawName
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleaned = stripUnsafeFilenameChars(rawName);
   if (!cleaned) {
     return fallback.toLowerCase().endsWith('.wav') ? fallback : `${fallback}.wav`;
   }
@@ -55,7 +56,7 @@ export function parseWavDurationFromBytes(bytes: Uint8Array): number {
 }
 
 export function sanitizeFolderName(name: string): string {
-  return name.replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 48);
+  return stripUnsafeFilenameChars(name).slice(0, 48);
 }
 
 export function loadAudioFolders(): string[] {

@@ -4,6 +4,13 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
+import {
+  AiSlidingWindowRateLimiter,
+  parseOcrParagraphsResponse,
+  sanitizeAssistantInput,
+  SERVER_SECURITY_HEADERS,
+  validateOcrImageBase64,
+} from './src/lib/serverSecurity';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,28 +21,33 @@ const isProduction = process.env.NODE_ENV === 'production';
 const ALLOWED_OCR_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 const AI_RATE_LIMIT_MAX = 45;
 const AI_RATE_LIMIT_WINDOW_MS = 60_000;
-const aiRateBuckets = new Map<string, number[]>();
+const aiRateLimiter = new AiSlidingWindowRateLimiter(AI_RATE_LIMIT_MAX, AI_RATE_LIMIT_WINDOW_MS);
+
+function applySecurityHeaders(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction
+) {
+  for (const [header, value] of Object.entries(SERVER_SECURITY_HEADERS)) {
+    res.setHeader(header, value);
+  }
+  if (req.path.startsWith('/api/')) {
+    res.setHeader('Cache-Control', 'no-store');
+  }
+  next();
+}
 
 function checkAiRateLimit(req: express.Request, res: express.Response, next: express.NextFunction) {
   const clientIp = req.ip || req.socket.remoteAddress || 'local';
-  const now = Date.now();
-  const recent = (aiRateBuckets.get(clientIp) ?? []).filter(
-    (ts) => now - ts < AI_RATE_LIMIT_WINDOW_MS
-  );
-  if (recent.length >= AI_RATE_LIMIT_MAX) {
+  const result = aiRateLimiter.consume(clientIp);
+  res.setHeader('X-RateLimit-Limit', String(AI_RATE_LIMIT_MAX));
+  res.setHeader('X-RateLimit-Remaining', String(result.remaining));
+  if (!result.allowed) {
+    res.setHeader('Retry-After', String(result.retryAfterSeconds));
     res.status(429).json({
       error: 'Too many AI requests from this client. Please retry shortly.',
     });
     return;
-  }
-  recent.push(now);
-  aiRateBuckets.set(clientIp, recent);
-  if (aiRateBuckets.size > 1024) {
-    for (const [k, list] of aiRateBuckets.entries()) {
-      if (list.length === 0 || now - list[list.length - 1] >= AI_RATE_LIMIT_WINDOW_MS) {
-        aiRateBuckets.delete(k);
-      }
-    }
   }
   next();
 }
@@ -66,11 +78,37 @@ function createGenAIClient(): GoogleGenAI | null {
   });
 }
 
+function requireGenAIClient(res: express.Response, unavailableMessage: string): GoogleGenAI | null {
+  const client = createGenAIClient();
+  if (!client) {
+    res.status(503).json({ error: unavailableMessage });
+    return null;
+  }
+  return client;
+}
+
+const UPSTREAM_AI_TIMEOUT_MS = 45_000;
+
+function sendUpstreamAiError(res: express.Response, err: unknown, fallbackMessage: string): void {
+  const name = err && typeof err === 'object' && 'name' in err ? String((err as { name?: unknown }).name) : '';
+  if (name === 'TimeoutError' || name === 'AbortError') {
+    res.status(504).json({ error: 'Upstream AI request timed out. Please retry.' });
+    return;
+  }
+  res.status(500).json({ error: fallbackMessage });
+}
+
 async function startServer() {
   const app = express();
+  app.disable('x-powered-by');
   const httpServer = http.createServer(app);
-  app.use(express.json({ limit: '15mb' }));
+  httpServer.headersTimeout = 15_000;
+  httpServer.requestTimeout = 90_000;
+  httpServer.keepAliveTimeout = 5_000;
+  const standardJsonParser = express.json({ limit: '64kb' });
+  const ocrJsonParser = express.json({ limit: '15mb' });
 
+  app.use(applySecurityHeaders);
   app.use('/api/ai/', checkAiRateLimit);
 
   app.get('/api/ai/status', (_req, res) => {
@@ -87,14 +125,12 @@ async function startServer() {
     });
   });
 
-  app.post('/api/ai/tts', async (req, res) => {
-    const client = createGenAIClient();
-    if (!client) {
-      res.status(503).json({
-        error: 'Cloud AI voice service is not configured. Using browser Web Speech synthesis.',
-      });
-      return;
-    }
+  app.post('/api/ai/tts', standardJsonParser, async (req, res) => {
+    const client = requireGenAIClient(
+      res,
+      'Cloud AI voice service is not configured. Using browser Web Speech synthesis.'
+    );
+    if (!client) return;
 
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     const requestedVoice = typeof req.body?.voiceName === 'string' ? req.body.voiceName : 'Kore';
@@ -128,6 +164,7 @@ async function startServer() {
           },
         ],
         config: {
+          abortSignal: AbortSignal.timeout(UPSTREAM_AI_TIMEOUT_MS),
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
@@ -148,21 +185,15 @@ async function startServer() {
         mimeType: 'audio/wav',
         voiceName,
       });
-    } catch {
-      res.status(500).json({ error: 'Failed to generate AI voice audio.' });
+    } catch (err) {
+      sendUpstreamAiError(res, err, 'Failed to generate AI voice audio.');
     }
   });
 
-  app.post('/api/ai/ocr', async (req, res) => {
-    const client = createGenAIClient();
-    if (!client) {
-      res.status(503).json({
-        error: 'OCR service requires server-side Gemini configuration.',
-      });
-      return;
-    }
+  app.post('/api/ai/ocr', ocrJsonParser, async (req, res) => {
+    const client = requireGenAIClient(res, 'OCR service requires server-side Gemini configuration.');
+    if (!client) return;
 
-    const imageBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64 : '';
     const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'image/jpeg';
     const mimeType = ALLOWED_OCR_MIME_TYPES.has(rawMime) ? rawMime : '';
 
@@ -171,7 +202,8 @@ async function startServer() {
       return;
     }
 
-    if (!imageBase64 || imageBase64.length < 32) {
+    const imageBase64 = validateOcrImageBase64(req.body?.imageBase64);
+    if (!imageBase64) {
       res.status(400).json({ error: 'Valid base64 page image is required for OCR.' });
       return;
     }
@@ -193,6 +225,7 @@ async function startServer() {
           ],
         },
         config: {
+          abortSignal: AbortSignal.timeout(UPSTREAM_AI_TIMEOUT_MS),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -207,35 +240,19 @@ async function startServer() {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{"paragraphs":[]}').trim()) as {
-        paragraphs?: string[];
-      };
-      const paragraphs = Array.isArray(parsed.paragraphs)
-        ? parsed.paragraphs.map((p) => String(p).trim()).filter(Boolean)
-        : [];
-
+      const paragraphs = parseOcrParagraphsResponse(response.text);
       res.json({ paragraphs });
-    } catch {
-      res.status(500).json({ error: 'OCR extraction failed.' });
+    } catch (err) {
+      sendUpstreamAiError(res, err, 'OCR extraction failed.');
     }
   });
 
-  app.post('/api/ai/assistant', async (req, res) => {
-    const client = createGenAIClient();
-    if (!client) {
-      res.status(503).json({
-        error: 'AI reading assistant is not configured on this server.',
-      });
-      return;
-    }
+  app.post('/api/ai/assistant', standardJsonParser, async (req, res) => {
+    const client = requireGenAIClient(res, 'AI reading assistant is not configured on this server.');
+    if (!client) return;
 
-    const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
-    const documentTitle = typeof req.body?.documentTitle === 'string' ? req.body.documentTitle : 'Document';
-    const contextText = typeof req.body?.contextText === 'string' ? req.body.contextText.slice(0, 28000) : '';
-    const rawPage = Number(req.body?.pageNumber);
-    const pageNumber = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
-
-    if (!question) {
+    const sanitized = sanitizeAssistantInput(req.body);
+    if (!sanitized) {
       res.status(400).json({ error: 'Please enter a question or request.' });
       return;
     }
@@ -243,8 +260,9 @@ async function startServer() {
     try {
       const response = await client.models.generateContent({
         model: 'gemini-4-hydrogen',
-        contents: `Document: "${documentTitle}" (currently viewing page ${pageNumber}).\n\nExtracted Document Text:\n${contextText || '(No text extracted on current page.)'}\n\nUser Request: ${question}`,
+        contents: `Document: "${sanitized.documentTitle}" (currently viewing page ${sanitized.pageNumber}).\n\nExtracted Document Text:\n${sanitized.contextText || '(No text extracted on current page.)'}\n\nUser Request: ${sanitized.question}`,
         config: {
+          abortSignal: AbortSignal.timeout(UPSTREAM_AI_TIMEOUT_MS),
           systemInstruction:
             'You are a concise, precise reading assistant inside SmartPDF. Answer questions, summarize passages, or define concepts strictly grounded in the provided document text. Keep responses clear, well-structured, and under 220 words unless more detail is explicitly requested. If the answer is not in the provided text, say so clearly.',
         },
@@ -253,10 +271,28 @@ async function startServer() {
       res.json({
         answer: (response.text ?? '').trim() || 'No response generated.',
       });
-    } catch {
-      res.status(500).json({ error: 'AI assistant request failed.' });
+    } catch (err) {
+      sendUpstreamAiError(res, err, 'AI assistant request failed.');
     }
   });
+
+  app.use(
+    '/api',
+    (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+      if (err && typeof err === 'object' && 'status' in err) {
+        const statusCode = Number((err as { status?: unknown }).status);
+        if (statusCode === 413) {
+          res.status(413).json({ error: 'Request payload exceeds the maximum allowed size.' });
+          return;
+        }
+        if (statusCode === 400) {
+          res.status(400).json({ error: 'Malformed JSON request body.' });
+          return;
+        }
+      }
+      next(err);
+    }
+  );
 
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');

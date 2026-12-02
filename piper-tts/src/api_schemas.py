@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from typing import Literal, Optional
@@ -15,6 +16,7 @@ MAX_BATCH_SENTENCE_CHARS = 1_000
 MAX_BATCH_TOTAL_CHARS = 25_000
 
 _VOICE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+_LANGUAGE_CODE_PATTERN = re.compile(r"^[A-Za-z]{2,3}(?:[_-][A-Za-z0-9]{2,8}){0,2}$")
 
 
 def _validate_voice_identifier(value: Optional[str]) -> Optional[str]:
@@ -596,6 +598,14 @@ class TrainingProjectCreateRequest(BaseModel):
     base_voice_id: str = Field(default="en_US-lessac-medium", min_length=3, max_length=80)
     language_code: str = Field(default="en_US", min_length=2, max_length=32)
 
+    @field_validator("language_code")
+    @classmethod
+    def check_language_code(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not _LANGUAGE_CODE_PATTERN.match(cleaned):
+            raise ValueError("Invalid language code format (expected e.g. 'en_US' or 'en').")
+        return cleaned
+
 
 class TrainingConsentRequest(BaseModel):
     """Explicit speaker consent attestation and license compliance verification."""
@@ -617,7 +627,7 @@ class TrainingRecordingInput(BaseModel):
 
     clip_id: Optional[str] = Field(default=None, max_length=80)
     filename: Optional[str] = Field(default=None, max_length=120)
-    wav_base64: str = Field(..., min_length=16)
+    wav_base64: str = Field(..., min_length=16, max_length=24_000_000)
     transcript: Optional[str] = Field(default=None, max_length=2000)
 
 
@@ -637,6 +647,13 @@ class TrainingSplitRequest(BaseModel):
 
     train_ratio: float = Field(default=0.85, gt=0.5, lt=0.99)
     seed: int = Field(default=42, ge=0, le=1_000_000)
+
+    @field_validator("train_ratio")
+    @classmethod
+    def check_finite_ratio(cls, value: float) -> float:
+        if not math.isfinite(value):
+            raise ValueError("Train ratio must be a finite number.")
+        return value
 
 
 class TrainingStartRequest(BaseModel):
@@ -674,6 +691,17 @@ class StagedTrainedModelImportRequest(BaseModel):
     onnx_base64: str = Field(..., min_length=16)
     config_json: str = Field(..., min_length=16, max_length=2_000_000)
 
+    @field_validator("config_json")
+    @classmethod
+    def check_config_json_object(cls, value: str) -> str:
+        try:
+            parsed = json.loads(value)
+        except Exception as exc:
+            raise ValueError("config_json must be valid JSON.") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("config_json must represent a JSON object.")
+        return value
+
 
 class WordTimestampItem(BaseModel):
     """Verified word-level audio alignment span relative to input text."""
@@ -709,3 +737,8 @@ class StagedVoicePreviewRequest(BaseModel):
         max_length=1000,
     )
     speed: float = Field(default=1.0, ge=0.25, le=3.0)
+
+    @field_validator("speed")
+    @classmethod
+    def check_finite_preview_speed(cls, value: float) -> float:
+        return _validate_finite_speed(value)
