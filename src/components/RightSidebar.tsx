@@ -213,6 +213,7 @@ export function RightSidebar({
                 <input
                   id="bookmark-label-input"
                   type="text"
+                  maxLength={160}
                   value={bookmarkTitle}
                   onChange={(e) => setBookmarkTitle(e.target.value)}
                   placeholder={`Label (default: Page ${currentPage})`}
@@ -321,6 +322,7 @@ export function RightSidebar({
               <textarea
                 id="reading-note-textarea"
                 rows={3}
+                maxLength={5000}
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
                 placeholder="Write a margin note or insight..."
@@ -474,6 +476,7 @@ export function RightSidebar({
             >
               <input
                 type="text"
+                maxLength={2000}
                 value={assistantInput}
                 onChange={(e) => setAssistantInput(e.target.value)}
                 placeholder={

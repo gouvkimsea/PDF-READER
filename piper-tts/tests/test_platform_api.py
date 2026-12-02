@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from examples.python_client import PiperTTSClient  # noqa: E402
 from src.api import create_app  # noqa: E402
 from src.errors import sanitize_public_error  # noqa: E402
+from src.platform_security import SlidingWindowRateLimiter  # noqa: E402
 from src.audio_store import BoundedAudioStore, SynthesisAudioCache  # noqa: E402
 from src.model_cache import InferenceConcurrencyLimiter, VoiceModelCache  # noqa: E402
 from src.tts_engine import DEFAULT_MODELS_DIR  # noqa: E402
@@ -189,6 +190,13 @@ class TestPiperDeveloperPlatform(unittest.TestCase):
             "Error reading [redacted]",
         )
         self.assertEqual(sanitize_public_error("   ", "Fallback error."), "Fallback error.")
+
+    def test_sliding_window_rate_limiter_bounds_unique_clients(self) -> None:
+        limiter = SlidingWindowRateLimiter(max_requests=5, window_seconds=60, max_buckets=3)
+        for idx in range(6):
+            allowed, _, _, _ = limiter.check_and_record(f"client-{idx}")
+            self.assertTrue(allowed)
+        self.assertLessEqual(len(limiter._buckets), 3)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import math
 import os
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Iterable, Optional
 
 from fastapi import status
@@ -124,13 +124,19 @@ class ApiKeyAuthMiddleware:
 
 
 class SlidingWindowRateLimiter:
-    """Thread-safe per-client sliding-window request rate limiter."""
+    """Thread-safe per-client sliding-window request rate limiter with bounded bucket memory."""
 
-    def __init__(self, max_requests: int = 120, window_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        max_requests: int = 120,
+        window_seconds: int = 60,
+        max_buckets: int = 2048,
+    ) -> None:
         self.max_requests = max(1, int(max_requests))
         self.window_seconds = max(1, int(window_seconds))
+        self.max_buckets = max(1, int(max_buckets))
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     def check_and_record(self, bucket_key: str) -> tuple[bool, int, int, int]:
         """Return `(allowed, limit, remaining, retry_after_sec)`."""
@@ -141,14 +147,25 @@ class SlidingWindowRateLimiter:
             if dq is None:
                 dq = deque()
                 self._buckets[bucket_key] = dq
+            else:
+                self._buckets.move_to_end(bucket_key)
             while dq and dq[0] <= cutoff:
                 dq.popleft()
 
-            # Prune completely stale idle buckets periodically so memory stays bounded.
-            if len(self._buckets) > 2048:
-                stale = [k for k, q in self._buckets.items() if not q]
-                for k in stale[:512]:
+            # Prune expired idle buckets first, then oldest-used buckets if still over capacity.
+            if len(self._buckets) > self.max_buckets:
+                stale = [
+                    k
+                    for k, q in self._buckets.items()
+                    if k != bucket_key and (not q or q[-1] <= cutoff)
+                ]
+                for k in stale:
                     del self._buckets[k]
+                while len(self._buckets) > self.max_buckets:
+                    oldest_key, _ = self._buckets.popitem(last=False)
+                    if oldest_key == bucket_key:
+                        self._buckets[oldest_key] = dq
+                        break
 
             if len(dq) >= self.max_requests:
                 oldest = dq[0]
