@@ -6,8 +6,10 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   AiSlidingWindowRateLimiter,
+  isPlainJsonObject,
   parseOcrParagraphsResponse,
   sanitizeAssistantInput,
+  sanitizeTtsInput,
   SERVER_SECURITY_HEADERS,
   validateOcrImageBase64,
 } from './src/lib/serverSecurity';
@@ -62,12 +64,21 @@ const AI_VOICES = [
 
 const VALID_VOICE_IDS = new Set<string>(AI_VOICES.map((v) => v.id));
 
+let cachedGenAIApiKey = '';
+let cachedGenAIClient: GoogleGenAI | null = null;
+
 function createGenAIClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
   if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    cachedGenAIApiKey = '';
+    cachedGenAIClient = null;
     return null;
   }
-  return new GoogleGenAI({
+  if (cachedGenAIClient && cachedGenAIApiKey === apiKey) {
+    return cachedGenAIClient;
+  }
+  cachedGenAIApiKey = apiKey;
+  cachedGenAIClient = new GoogleGenAI({
     apiKey,
     apiVersion: 'v1beta',
     httpOptions: {
@@ -76,6 +87,7 @@ function createGenAIClient(): GoogleGenAI | null {
       },
     },
   });
+  return cachedGenAIClient;
 }
 
 function requireGenAIClient(res: express.Response, unavailableMessage: string): GoogleGenAI | null {
@@ -111,6 +123,16 @@ async function startServer() {
   app.use(applySecurityHeaders);
   app.use('/api/ai/', checkAiRateLimit);
 
+  app.get('/api/health', (_req, res) => {
+    const client = createGenAIClient();
+    res.json({
+      status: 'ok',
+      service: 'smartpdf-web',
+      geminiConfigured: Boolean(client),
+      uptimeSec: Math.floor(process.uptime()),
+    });
+  });
+
   app.get('/api/ai/status', (_req, res) => {
     const client = createGenAIClient();
     res.json({
@@ -132,20 +154,11 @@ async function startServer() {
     );
     if (!client) return;
 
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    const requestedVoice = typeof req.body?.voiceName === 'string' ? req.body.voiceName : 'Kore';
-    const voiceName = VALID_VOICE_IDS.has(requestedVoice) ? requestedVoice : 'Kore';
-    const style =
-      typeof req.body?.style === 'string' && req.body.style.trim()
-        ? req.body.style.trim().slice(0, 260)
-        : 'Warm, expressive human audiobook narrator with natural conversational cadence, gentle pitch contour, subtle breath pauses at punctuation, and zero robotic flatness';
-
-    if (!text) {
+    const sanitizedTts = sanitizeTtsInput(req.body, VALID_VOICE_IDS);
+    if (!sanitizedTts) {
       res.status(400).json({ error: 'Text is required for speech generation.' });
       return;
     }
-
-    const clippedText = text.slice(0, 2400);
 
     try {
       const response = await client.models.generateContent({
@@ -155,9 +168,9 @@ async function startServer() {
             role: 'user',
             parts: [
               {
-                text: clippedText,
+                text: sanitizedTts.text,
                 speechMetadata: {
-                  style,
+                  style: sanitizedTts.style,
                 },
               },
             ],
@@ -168,7 +181,7 @@ async function startServer() {
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+              prebuiltVoiceConfig: { voiceName: sanitizedTts.voiceName },
             },
           },
         },
@@ -183,7 +196,7 @@ async function startServer() {
       res.json({
         audioBase64: base64Audio,
         mimeType: 'audio/wav',
-        voiceName,
+        voiceName: sanitizedTts.voiceName,
       });
     } catch (err) {
       sendUpstreamAiError(res, err, 'Failed to generate AI voice audio.');
@@ -194,7 +207,12 @@ async function startServer() {
     const client = requireGenAIClient(res, 'OCR service requires server-side Gemini configuration.');
     if (!client) return;
 
-    const rawMime = typeof req.body?.mimeType === 'string' ? req.body.mimeType.trim() : 'image/jpeg';
+    if (!isPlainJsonObject(req.body)) {
+      res.status(400).json({ error: 'JSON object request body is required for OCR.' });
+      return;
+    }
+
+    const rawMime = typeof req.body.mimeType === 'string' ? req.body.mimeType.trim() : 'image/jpeg';
     const mimeType = ALLOWED_OCR_MIME_TYPES.has(rawMime) ? rawMime : '';
 
     if (!mimeType) {
@@ -202,7 +220,7 @@ async function startServer() {
       return;
     }
 
-    const imageBase64 = validateOcrImageBase64(req.body?.imageBase64);
+    const imageBase64 = validateOcrImageBase64(req.body.imageBase64);
     if (!imageBase64) {
       res.status(400).json({ error: 'Valid base64 page image is required for OCR.' });
       return;
@@ -276,6 +294,10 @@ async function startServer() {
     }
   });
 
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
   app.use(
     '/api',
     (err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -294,6 +316,8 @@ async function startServer() {
     }
   );
 
+  let viteServer: { close: () => Promise<void> } | null = null;
+
   if (!isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const disableHmr = process.env.DISABLE_HMR === 'true';
@@ -307,6 +331,7 @@ async function startServer() {
       },
       appType: 'spa',
     });
+    viteServer = vite;
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
@@ -315,6 +340,27 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
+
+  let isShuttingDown = false;
+  const shutdown = (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    const forceTimer = setTimeout(() => process.exit(1), 5_000);
+    forceTimer.unref();
+
+    httpServer.close(() => {
+      void (viteServer ? viteServer.close() : Promise.resolve())
+        .catch(() => {})
+        .finally(() => {
+          clearTimeout(forceTimer);
+          process.exit(0);
+        });
+    });
+    console.log(`Received ${signal}; shutting down SmartPDF server gracefully.`);
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 
   httpServer.listen(PORT, HOST, () => {
     console.log(`SmartPDF server listening on http://${HOST}:${PORT}`);

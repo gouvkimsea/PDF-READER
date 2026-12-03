@@ -180,6 +180,12 @@ class TestPiperDeveloperPlatform(unittest.TestCase):
             )
             self.assertEqual(bad_limit.status_code, 422)
 
+            bad_align = client.get(
+                "/api/tts/alignments/not-valid-hex",
+                headers={"X-API-Key": "secret-key-1"},
+            )
+            self.assertEqual(bad_align.status_code, 404)
+
     def test_sanitize_public_error_redacts_internal_paths(self) -> None:
         self.assertEqual(
             sanitize_public_error(r"Failed opening C:\Users\User\secret\model.onnx"),

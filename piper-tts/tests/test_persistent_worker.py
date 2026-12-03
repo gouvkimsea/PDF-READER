@@ -285,6 +285,42 @@ class TestPersistentWorkerArchitecture(unittest.TestCase):
             with mock.patch.dict(os.environ, {"PIPER_CPU_THREADS": "2"}):
                 self.assertEqual(resolve_default_intra_op_threads(), 2)
 
+    def test_cancelled_tasks_do_not_inflate_completed_count(self) -> None:
+        service = PersistentPiperService(
+            models_dir=DEFAULT_MODELS_DIR,
+            max_workers=1,
+            max_queue_size=4,
+            voice_cache=self.voice_cache,
+            audio_cache=self.audio_cache,
+            audio_store=self.audio_store,
+        )
+        try:
+            gate = threading.Event()
+            entered = threading.Event()
+
+            def blocking_task() -> str:
+                entered.set()
+                gate.wait(timeout=5.0)
+                return "ok"
+
+            f1 = service.submit(blocking_task)
+            self.assertTrue(entered.wait(timeout=2.0))
+
+            cancel_evt = threading.Event()
+            cancel_evt.set()
+            f_cancelled = service.submit(lambda: "never", cancel_event=cancel_evt)
+
+            gate.set()
+            self.assertEqual(f1.result(timeout=2.0), "ok")
+            with self.assertRaises(TTSCancelledError):
+                f_cancelled.result(timeout=2.0)
+
+            stats = service.stats
+            self.assertEqual(stats["completed_requests"], 1)
+            self.assertEqual(stats["cancelled_requests"], 1)
+        finally:
+            service.shutdown(wait=True, timeout_sec=2.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

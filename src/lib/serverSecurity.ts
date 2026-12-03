@@ -118,32 +118,75 @@ export interface SanitizedAssistantInput {
   pageNumber: number;
 }
 
+export interface SanitizedTtsInput {
+  text: string;
+  voiceName: string;
+  style: string;
+}
+
+const DEFAULT_TTS_STYLE =
+  'Warm, expressive human audiobook narrator with natural conversational cadence, gentle pitch contour, subtle breath pauses at punctuation, and zero robotic flatness';
+
+/**
+ * Type guard checking whether a parsed JSON body is a non-null plain object.
+ */
+export function isPlainJsonObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeSingleLineText(raw: unknown, maxChars: number): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxChars);
+}
+
+/**
+ * Sanitizes and validates `/api/ai/tts` request fields.
+ */
+export function sanitizeTtsInput(
+  body: unknown,
+  validVoiceIds: ReadonlySet<string>,
+  defaultVoice = 'Kore'
+): SanitizedTtsInput | null {
+  if (!isPlainJsonObject(body)) {
+    return null;
+  }
+  const text = typeof body.text === 'string' ? body.text.trim().slice(0, 2_400) : '';
+  if (!text) {
+    return null;
+  }
+  const requestedVoice = typeof body.voiceName === 'string' ? body.voiceName.trim() : defaultVoice;
+  const voiceName = validVoiceIds.has(requestedVoice) ? requestedVoice : defaultVoice;
+  const style = sanitizeSingleLineText(body.style, 260) || DEFAULT_TTS_STYLE;
+  return { text, voiceName, style };
+}
+
 /**
  * Sanitizes and bounds user-supplied parameters sent to `/api/ai/assistant`.
  */
 export function sanitizeAssistantInput(body: unknown): SanitizedAssistantInput | null {
-  const payload = body && typeof body === 'object' ? (body as Record<string, unknown>) : {};
+  if (!isPlainJsonObject(body)) {
+    return null;
+  }
   const question =
-    typeof payload.question === 'string'
-      ? payload.question.trim().slice(0, MAX_ASSISTANT_QUESTION_CHARS)
+    typeof body.question === 'string'
+      ? body.question.trim().slice(0, MAX_ASSISTANT_QUESTION_CHARS)
       : '';
   if (!question) {
     return null;
   }
 
-  const rawTitle = typeof payload.documentTitle === 'string' ? payload.documentTitle : '';
-  const cleanedTitle = rawTitle
-    .replace(/[\u0000-\u001F\u007F]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_ASSISTANT_TITLE_CHARS);
+  const cleanedTitle = sanitizeSingleLineText(body.documentTitle, MAX_ASSISTANT_TITLE_CHARS);
 
   const contextText =
-    typeof payload.contextText === 'string'
-      ? payload.contextText.slice(0, MAX_ASSISTANT_CONTEXT_CHARS)
+    typeof body.contextText === 'string'
+      ? body.contextText.slice(0, MAX_ASSISTANT_CONTEXT_CHARS)
       : '';
 
-  const rawPage = Number(payload.pageNumber);
+  const rawPage = Number(body.pageNumber);
   const pageNumber = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
 
   return {

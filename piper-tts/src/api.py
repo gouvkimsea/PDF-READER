@@ -229,6 +229,7 @@ except ImportError:
 DEFAULT_MAX_REQUEST_BYTES = 256 * 1024  # 256 KB JSON cap (supports 100k-char background jobs)
 
 _HEX_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+_ALIGNMENT_ID_RE = re.compile(r"^[a-f0-9]{16}$")
 
 
 class _BodyTooLargeError(Exception):
@@ -786,7 +787,7 @@ def create_app(
     async def health_check() -> HealthResponse:
         providers = ort.get_available_providers()
         cpu_ok = "CPUExecutionProvider" in providers
-        voices, unavailable = inspect_local_models(resolved_models_dir)
+        voices, unavailable = await run_in_threadpool(inspect_local_models, resolved_models_dir)
         voice_names = {v.name for v in voices}
 
         model_ready = False
@@ -854,7 +855,7 @@ def create_app(
     )
     async def list_voices() -> VoicesListResponse:
         cur_default = voice_state["default_voice"]
-        voices, unavailable = inspect_local_models(resolved_models_dir)
+        voices, unavailable = await run_in_threadpool(inspect_local_models, resolved_models_dir)
         public_voices = [
             VoiceInfoResponse(
                 id=v.name,
@@ -995,9 +996,9 @@ def create_app(
     )
     async def get_metrics() -> dict[str, Any]:
         svc_stats = service.stats
-        cache_stats = active_audio_cache.stats()
+        cache_stats = await run_in_threadpool(active_audio_cache.stats)
         cpu_pct, cpu_kind = _sample_process_cpu_percent()
-        rss_mb, sys_total_mb, sys_load_pct, ram_kind = _get_memory_metrics()
+        rss_mb, sys_total_mb, sys_load_pct, ram_kind = await run_in_threadpool(_get_memory_metrics)
         loaded_voices = active_cache.cached_model_names
         with metrics_lock:
             total = int(metrics_state["total_syntheses"])
@@ -1043,7 +1044,14 @@ def create_app(
             "current_voice": current_voice,
             "loaded_voices": loaded_voices,
             "model_loading_status": model_loading_status,
-            "model_last_error": active_cache.last_init_error,
+            "model_last_error": (
+                sanitize_public_error(
+                    active_cache.last_init_error,
+                    "Model initialization failed.",
+                )
+                if active_cache.last_init_error
+                else None
+            ),
             "active_workers": svc_stats["active_workers"],
             "queued_requests": svc_stats["queued_requests"],
             "active_inferences": active_limiter.stats["active"],
@@ -1113,8 +1121,8 @@ def create_app(
         summary="Detect text language and resolve a compatible installed local Piper voice",
     )
     async def resolve_language_endpoint(payload: TTSRequest) -> dict[str, Any]:
-        detected = detect_text_language(payload.text)
-        local_voices = discover_local_voices(resolved_models_dir)
+        detected = await run_in_threadpool(detect_text_language, payload.text)
+        local_voices = await run_in_threadpool(discover_local_voices, resolved_models_dir)
         installed_tuples = [(v.name, v.language_code, v.quality) for v in local_voices]
         compatible = [
             v.name
@@ -1201,27 +1209,22 @@ def create_app(
         )
         return voice_id, voice_version, detected_lang, None
 
-    @app.post(
-        "/api/tts",
-        tags=["Synthesis"],
-        summary="Synthesize speech and return WAV audio",
-        responses={
-            200: {
-                "description": "Synthesized 16-bit PCM WAV audio stream",
-                "content": {"audio/wav": {}},
-            },
-            400: {"model": ErrorResponse},
-            404: {"model": ErrorResponse},
-            413: {"model": ErrorResponse},
-            422: {"model": ErrorResponse},
-        },
-    )
-    async def synthesize_speech(payload: TTSRequest, request: Request) -> Response:
-        voice_id, voice_version, detected_lang, rejection = _resolve_request_voice_with_language(
-            payload
+    async def _execute_tts_request(
+        payload: TTSRequest,
+        request: Request,
+        dedupe_prefix: str = "",
+    ) -> tuple[
+        Optional[
+            tuple[str, Any, bytes, int, float, bool, str, str, list[dict[str, Any]]]
+        ],
+        Optional[JSONResponse],
+    ]:
+        voice_id, voice_version, detected_lang, rejection = await run_in_threadpool(
+            _resolve_request_voice_with_language,
+            payload,
         )
         if rejection is not None or voice_id is None:
-            return rejection  # type: ignore[return-value]
+            return None, rejection
 
         priority_map = {
             "high": PRIORITY_HIGH,
@@ -1241,7 +1244,7 @@ def create_app(
         cancel_event = threading.Event() if req_priority >= PRIORITY_NORMAL else None
         prep_cfg = _to_preprocessor_config(payload.preprocessing)
         dedupe_key = (
-            f"{voice_id}|{voice_version}|{round(payload.speed, 4)}|{payload.speaker_id}|"
+            f"{dedupe_prefix}{voice_id}|{voice_version}|{round(payload.speed, 4)}|{payload.speaker_id}|"
             f"{payload.sentence_pause_ms}|{payload.paragraph_pause_ms}|"
             f"{prep_cfg.fingerprint()}|{payload.text.strip()}"
         )
@@ -1292,6 +1295,7 @@ def create_app(
                 break
             if cancel_event is not None and await request.is_disconnected():
                 cancel_event.set()
+                fut.cancel()
                 break
 
         (
@@ -1303,6 +1307,53 @@ def create_app(
             alignment_mode,
             word_timestamps,
         ) = await async_fut
+
+        return (
+            (
+                voice_id,
+                detected_lang,
+                wav_bytes,
+                sample_rate,
+                duration_sec,
+                cache_hit,
+                resolved_version,
+                alignment_mode,
+                word_timestamps,
+            ),
+            None,
+        )
+
+    @app.post(
+        "/api/tts",
+        tags=["Synthesis"],
+        summary="Synthesize speech and return WAV audio",
+        responses={
+            200: {
+                "description": "Synthesized 16-bit PCM WAV audio stream",
+                "content": {"audio/wav": {}},
+            },
+            400: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    async def synthesize_speech(payload: TTSRequest, request: Request) -> Response:
+        outcome, rejection = await _execute_tts_request(payload, request)
+        if rejection is not None or outcome is None:
+            return rejection  # type: ignore[return-value]
+
+        (
+            voice_id,
+            detected_lang,
+            wav_bytes,
+            sample_rate,
+            duration_sec,
+            cache_hit,
+            resolved_version,
+            alignment_mode,
+            word_timestamps,
+        ) = outcome
 
         resp_headers = {
             "Content-Disposition": 'inline; filename="speech.wav"',
@@ -1339,8 +1390,15 @@ def create_app(
         summary="Fetch full word-level timestamps for a large synthesized response",
     )
     async def get_tts_alignment(alignment_id: str) -> dict[str, Any]:
+        if not _ALIGNMENT_ID_RE.match(alignment_id):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Alignment entry not found or expired.",
+            )
         with alignment_store_lock:
             entry = alignment_store.get(alignment_id)
+            if entry is not None:
+                alignment_store.move_to_end(alignment_id)
         if entry is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -1358,68 +1416,12 @@ def create_app(
     async def synthesize_speech_aligned(
         payload: TTSRequest, request: Request
     ) -> Any:
-        voice_id, voice_version, _detected_lang, rejection = _resolve_request_voice_with_language(
-            payload
-        )
-        if rejection is not None or voice_id is None:
+        outcome, rejection = await _execute_tts_request(payload, request, dedupe_prefix="aligned|")
+        if rejection is not None or outcome is None:
             return rejection
-        req_priority = {"high": PRIORITY_HIGH, "normal": PRIORITY_NORMAL, "low": PRIORITY_LOW}.get(
-            payload.priority, PRIORITY_HIGH
-        )
-        cancel_event = threading.Event() if req_priority >= PRIORITY_NORMAL else None
-        prep_cfg = _to_preprocessor_config(payload.preprocessing)
-        dedupe_key = (
-            f"aligned|{voice_id}|{voice_version}|{round(payload.speed, 4)}|{payload.speaker_id}|"
-            f"{payload.sentence_pause_ms}|{payload.paragraph_pause_ms}|"
-            f"{prep_cfg.fingerprint()}|{payload.text.strip()}"
-        )
-
-        def _run() -> tuple[bytes, int, float, bool, str, str, list[dict[str, Any]]]:
-            started = time.perf_counter()
-            engine = _get_engine(voice_id)
-            wav_bytes, result = engine.synthesize_to_bytes(
-                text=payload.text,
-                speed=payload.speed,
-                speaker_id=payload.speaker_id,
-                sentence_pause_ms=payload.sentence_pause_ms,
-                paragraph_pause_ms=payload.paragraph_pause_ms,
-                preprocessing=prep_cfg,
-                cancel_event=cancel_event,
-            )
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
-            _record_synth_metric(
-                elapsed_ms,
-                result.audio_duration_sec,
-                result.cache_hit,
-                voice_id,
-                len(payload.text),
-            )
-            return (
-                wav_bytes,
-                result.sample_rate,
-                result.audio_duration_sec,
-                result.cache_hit,
-                result.model_version or voice_version,
-                result.alignment_mode,
-                list(result.word_timestamps),
-            )
-
-        fut = service.submit(
-            _run,
-            cancel_event=cancel_event,
-            priority=req_priority,
-            dedupe_key=dedupe_key if cancel_event is None else None,
-            document_id=payload.document_id,
-        )
-        async_fut = asyncio.wrap_future(fut)
-        while not async_fut.done():
-            done, _pending = await asyncio.wait({async_fut}, timeout=0.1)
-            if done:
-                break
-            if cancel_event is not None and await request.is_disconnected():
-                cancel_event.set()
-                break
         (
+            voice_id,
+            _detected_lang,
             wav_bytes,
             sample_rate,
             duration_sec,
@@ -1427,7 +1429,7 @@ def create_app(
             resolved_version,
             alignment_mode,
             word_timestamps,
-        ) = await async_fut
+        ) = outcome
         return AlignedTTSResponse(
             audio_base64=base64.b64encode(wav_bytes).decode("ascii"),
             sample_rate=sample_rate,

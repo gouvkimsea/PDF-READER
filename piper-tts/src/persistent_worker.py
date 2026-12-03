@@ -16,7 +16,7 @@ try:
         BoundedAudioStore,
         SynthesisAudioCache,
     )
-    from .errors import TTSBusyError, TTSCancelledError
+    from .errors import TTSBusyError, TTSCancelledError, sanitize_public_error
     from .model_cache import (
         DEFAULT_INTRA_OP_THREADS,
         GLOBAL_VOICE_CACHE,
@@ -29,7 +29,7 @@ except ImportError:
         BoundedAudioStore,
         SynthesisAudioCache,
     )
-    from errors import TTSBusyError, TTSCancelledError
+    from errors import TTSBusyError, TTSCancelledError, sanitize_public_error
     from model_cache import (
         DEFAULT_INTRA_OP_THREADS,
         GLOBAL_VOICE_CACHE,
@@ -141,15 +141,17 @@ class PersistentPiperService:
                     continue
                 self._active_workers += 1
 
+            was_executed = False
+            was_cancelled = False
             try:
                 if task.cancel_event is not None and task.cancel_event.is_set():
-                    with self._state_lock:
-                        self._cancelled_tasks += 1
+                    was_cancelled = True
                     if not task.future.done():
                         task.future.set_exception(
                             TTSCancelledError("Queued synthesis task was cancelled.")
                         )
                 elif task.future.set_running_or_notify_cancel():
+                    was_executed = True
                     try:
                         result = task.fn()
                     except BaseException as exc:
@@ -158,6 +160,8 @@ class PersistentPiperService:
                     else:
                         if not task.future.done():
                             task.future.set_result(result)
+                else:
+                    was_cancelled = True
             finally:
                 with self._state_lock:
                     if task.dedupe_key is not None:
@@ -165,7 +169,10 @@ class PersistentPiperService:
                         if existing is task.future:
                             self._inflight_futures.pop(task.dedupe_key, None)
                     self._active_workers -= 1
-                    self._completed_tasks += 1
+                    if was_cancelled:
+                        self._cancelled_tasks += 1
+                    elif was_executed:
+                        self._completed_tasks += 1
                 self._queue.task_done()
 
     def warmup(self, voice_id: Optional[str] = None) -> bool:
@@ -183,7 +190,9 @@ class PersistentPiperService:
             self.startup_error = None
             return True
         except Exception as exc:
-            self.startup_error = str(exc)
+            self.startup_error = sanitize_public_error(
+                str(exc), "Voice model warmup failed."
+            )
             return False
 
     def submit(
@@ -316,6 +325,7 @@ class PersistentPiperService:
             if self._shutting_down:
                 return
             self._shutting_down = True
+            self._queued_tasks.clear()
 
         # Cancel queued-but-not-started tasks promptly so waiting callers fail fast.
         while True:
@@ -334,7 +344,7 @@ class PersistentPiperService:
                     task.future.set_exception(
                         TTSCancelledError("Piper TTS service is shutting down.")
                     )
-                self._queue.task_done()
+            self._queue.task_done()
 
         for _ in self._workers:
             try:

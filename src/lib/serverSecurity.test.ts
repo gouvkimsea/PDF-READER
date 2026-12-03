@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AiSlidingWindowRateLimiter,
+  isPlainJsonObject,
   MAX_ASSISTANT_QUESTION_CHARS,
   MAX_ASSISTANT_TITLE_CHARS,
   parseOcrParagraphsResponse,
   sanitizeAssistantInput,
+  sanitizeTtsInput,
   validateOcrImageBase64,
 } from './serverSecurity';
 import { normalizeLoadedPreferences, sanitizeGenerationHistory } from './storage';
@@ -171,4 +173,23 @@ test('fnv1aHash32 and isValidVoiceModelId behave deterministically and safely', 
   assert.equal(isValidVoiceModelId('en_GB-alba-medium'), true);
   assert.equal(isValidVoiceModelId('../bad/voice'), false);
   assert.equal(isValidVoiceModelId('a b'), false);
+});
+
+test('isPlainJsonObject and sanitizeTtsInput validate TTS payloads', () => {
+  assert.equal(isPlainJsonObject(null), false);
+  assert.equal(isPlainJsonObject(['array']), false);
+  assert.equal(isPlainJsonObject({ ok: true }), true);
+
+  const validVoices = new Set(['Kore', 'Puck']);
+  assert.equal(sanitizeTtsInput(['bad'], validVoices), null);
+  assert.equal(sanitizeTtsInput({ text: '   ' }, validVoices), null);
+
+  const tts = sanitizeTtsInput(
+    { text: '  Hello world  ', voiceName: 'UnknownVoice', style: 'Warm\x00\nvoice' },
+    validVoices
+  );
+  assert.ok(tts);
+  assert.equal(tts.text, 'Hello world');
+  assert.equal(tts.voiceName, 'Kore');
+  assert.equal(tts.style, 'Warm voice');
 });
