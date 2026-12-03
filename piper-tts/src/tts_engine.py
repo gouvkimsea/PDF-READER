@@ -726,7 +726,7 @@ class OfflinePiperEngine:
             if isinstance(exc, (TTSCancelledError, TTSInputError, TTSConfigurationError, TTSSynthesisError)):
                 raise
             raise TTSSynthesisError(
-                f"Failed to synthesize audio to '{out_path}': {exc}"
+                f"Failed to synthesize audio to '{out_path.name}': {exc}"
             ) from exc
         finally:
             if temp_path.exists():

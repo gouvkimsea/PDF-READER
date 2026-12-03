@@ -25,6 +25,7 @@ try:
         TTSInputError,
         TTSModelNotFoundError,
         TTSSynthesisError,
+        sanitize_public_error,
     )
     from .model_cache import (
         VoiceModelCache,
@@ -40,6 +41,7 @@ except ImportError:
         TTSInputError,
         TTSModelNotFoundError,
         TTSSynthesisError,
+        sanitize_public_error,
     )
     from model_cache import (
         VoiceModelCache,
@@ -283,8 +285,9 @@ def validate_voice_files(
     size_bytes = 0
     if onnx_exists:
         try:
-            size_bytes += onnx_path.stat().st_size
-            if onnx_path.stat().st_size <= 0:
+            onnx_stat = onnx_path.stat()
+            size_bytes += onnx_stat.st_size
+            if onnx_stat.st_size <= 0:
                 errors.append("ONNX model file is empty (0 bytes).")
         except OSError:
             errors.append("Unable to stat ONNX model file.")
@@ -335,7 +338,8 @@ def validate_voice_files(
             if num_speakers > 1:
                 warnings.append(f"Multi-speaker model ({num_speakers} speakers; default speaker=0).")
         except Exception as exc:
-            errors.append(f"Invalid voice configuration JSON: {exc}")
+            detail = sanitize_public_error(str(exc), "Invalid JSON structure.")
+            errors.append(f"Invalid voice configuration JSON: {detail}")
 
     providers = ort.get_available_providers()
     if "CPUExecutionProvider" not in providers:
@@ -362,7 +366,8 @@ def validate_voice_files(
             del sess
             model_version = compute_model_version(onnx_path, cfg_path)
         except Exception as exc:
-            errors.append(f"ONNX Runtime failed to load model graph: {exc}")
+            detail = sanitize_public_error(str(exc), "Invalid or incompatible ONNX model.")
+            errors.append(f"ONNX Runtime failed to load model graph: {detail}")
     elif onnx_exists and cfg_exists and not errors:
         model_version = compute_model_version(onnx_path, cfg_path)
 
@@ -424,8 +429,9 @@ def install_voice_model(
         try:
             downloader(cleaned, staging_dir, True)
         except Exception as exc:
+            detail = sanitize_public_error(str(exc), "Download error.")
             raise TTSSynthesisError(
-                f"Failed to download Piper voice '{cleaned}': {exc}"
+                f"Failed to download Piper voice '{cleaned}': {detail}"
             ) from exc
 
         report = validate_voice_files(staging_dir, cleaned, check_session=True)
@@ -592,7 +598,8 @@ def list_voice_catalog(
                         "compatible": True,
                     }
         except Exception as exc:
-            remote_error = f"Offline or remote catalog unreachable: {exc}"
+            detail = sanitize_public_error(str(exc), "Connection failed.")
+            remote_error = f"Offline or remote catalog unreachable: {detail}"
 
     return {
         "default_voice": default_voice,
