@@ -523,7 +523,31 @@ class OfflinePiperEngine:
             word_timestamps=list(word_timestamps) if word_timestamps else [],
         )
 
-    def synthesize_to_bytes(
+    def _build_cache_result_loader(self, validated_speed: float):
+        def _result_loader(meta: dict) -> SynthesisResult:
+            return SynthesisResult(
+                output_path=Path(str(meta.get("output_path", "in-memory.wav"))),
+                sample_rate=int(meta["sample_rate"]),
+                channels=int(meta.get("channels", 1)),
+                sample_width_bytes=int(meta.get("sample_width_bytes", 2)),
+                num_frames=int(meta["num_frames"]),
+                num_chunks=int(meta.get("num_chunks", 1)),
+                num_paragraphs=int(meta.get("num_paragraphs", 1)),
+                audio_duration_sec=float(meta["audio_duration_sec"]),
+                synthesis_time_sec=0.0,
+                rtf=0.0,
+                peak_amplitude=int(meta.get("peak_amplitude", 1)),
+                providers=list(meta.get("providers") or ["CPUExecutionProvider"]),
+                speed=float(meta.get("speed", validated_speed)),
+                cache_hit=True,
+                model_version=str(meta.get("model_version") or self.model_version),
+                alignment_mode=str(meta.get("alignment_mode") or "sentence-only"),
+                word_timestamps=list(meta.get("word_timestamps") or []),
+            )
+
+        return _result_loader
+
+    def _prepare_synthesis_cache_plan(
         self,
         text: str,
         speed: float = 1.0,
@@ -531,13 +555,9 @@ class OfflinePiperEngine:
         max_chunk_chars: int = 360,
         sentence_pause_ms: int = 120,
         paragraph_pause_ms: int = 380,
-        batch_size: int = 16,
         use_cache: bool = True,
         preprocessing: Optional[PreprocessorConfig] = None,
-        on_progress: Optional[Callable[[int, int], None]] = None,
-        cancel_event: Optional[threading.Event] = None,
-    ) -> tuple[bytes, SynthesisResult]:
-        """Normalize text, synthesize offline in memory (with audio caching), and return WAV bytes."""
+    ) -> tuple[float, list[Any], Any, PreprocessorConfig, dict[str, Any], str]:
         validated_speed, chunks, syn_config = self._prepare_chunks_and_config(
             text=text,
             speed=speed,
@@ -578,48 +598,103 @@ class OfflinePiperEngine:
             if use_cache
             else ""
         )
+        return validated_speed, chunks, syn_config, active_prep, expected_settings, cache_key
 
-        def _result_loader(meta: dict) -> SynthesisResult:
-            return SynthesisResult(
-                output_path=Path(str(meta.get("output_path", "in-memory.wav"))),
-                sample_rate=int(meta["sample_rate"]),
-                channels=int(meta.get("channels", 1)),
-                sample_width_bytes=int(meta.get("sample_width_bytes", 2)),
-                num_frames=int(meta["num_frames"]),
-                num_chunks=int(meta.get("num_chunks", 1)),
-                num_paragraphs=int(meta.get("num_paragraphs", 1)),
-                audio_duration_sec=float(meta["audio_duration_sec"]),
-                synthesis_time_sec=0.0,
-                rtf=0.0,
-                peak_amplitude=int(meta.get("peak_amplitude", 1)),
-                providers=list(meta.get("providers") or ["CPUExecutionProvider"]),
-                speed=float(meta.get("speed", validated_speed)),
-                cache_hit=True,
-                model_version=str(meta.get("model_version") or self.model_version),
-                alignment_mode=str(meta.get("alignment_mode") or "sentence-only"),
-                word_timestamps=list(meta.get("word_timestamps") or []),
+    def _lookup_from_cache(
+        self,
+        cache_key: str,
+        expected_settings: dict[str, Any],
+        validated_speed: float,
+        chunks_len: int,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+    ) -> Optional[tuple[bytes, SynthesisResult]]:
+        if not cache_key:
+            return None
+        cached = self._audio_cache.get(
+            cache_key,
+            result_loader=self._build_cache_result_loader(validated_speed),
+            expected_settings=expected_settings,
+        )
+        if cached is None:
+            return None
+        cached_bytes, cached_res = cached
+        if (
+            cached_res.alignment_mode != "piper-phoneme-duration"
+            and self.supports_word_alignments
+        ):
+            return None
+        if on_progress is not None:
+            on_progress(chunks_len, chunks_len)
+        hit_res = replace(cached_res, synthesis_time_sec=0.0, rtf=0.0, cache_hit=True)
+        return cached_bytes, hit_res
+
+    def lookup_cached_bytes(
+        self,
+        text: str,
+        speed: float = 1.0,
+        speaker_id: Optional[int] = None,
+        max_chunk_chars: int = 360,
+        sentence_pause_ms: int = 120,
+        paragraph_pause_ms: int = 380,
+        preprocessing: Optional[PreprocessorConfig] = None,
+    ) -> Optional[tuple[bytes, SynthesisResult]]:
+        """Check the memory/disk audio cache without entering ONNX synthesis or queuing."""
+        validated_speed, chunks, _syn_config, _active_prep, expected_settings, cache_key = (
+            self._prepare_synthesis_cache_plan(
+                text=text,
+                speed=speed,
+                speaker_id=speaker_id,
+                max_chunk_chars=max_chunk_chars,
+                sentence_pause_ms=sentence_pause_ms,
+                paragraph_pause_ms=paragraph_pause_ms,
+                use_cache=True,
+                preprocessing=preprocessing,
             )
+        )
+        return self._lookup_from_cache(
+            cache_key=cache_key,
+            expected_settings=expected_settings,
+            validated_speed=validated_speed,
+            chunks_len=len(chunks),
+            on_progress=None,
+        )
+
+    def synthesize_to_bytes(
+        self,
+        text: str,
+        speed: float = 1.0,
+        speaker_id: Optional[int] = None,
+        max_chunk_chars: int = 360,
+        sentence_pause_ms: int = 120,
+        paragraph_pause_ms: int = 380,
+        batch_size: int = 16,
+        use_cache: bool = True,
+        preprocessing: Optional[PreprocessorConfig] = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> tuple[bytes, SynthesisResult]:
+        """Normalize text, synthesize offline in memory (with audio caching), and return WAV bytes."""
+        validated_speed, chunks, syn_config, active_prep, expected_settings, cache_key = (
+            self._prepare_synthesis_cache_plan(
+                text=text,
+                speed=speed,
+                speaker_id=speaker_id,
+                max_chunk_chars=max_chunk_chars,
+                sentence_pause_ms=sentence_pause_ms,
+                paragraph_pause_ms=paragraph_pause_ms,
+                use_cache=use_cache,
+                preprocessing=preprocessing,
+            )
+        )
 
         def _lookup_cache() -> Optional[tuple[bytes, SynthesisResult]]:
-            if not use_cache or not cache_key:
-                return None
-            cached = self._audio_cache.get(
-                cache_key,
-                result_loader=_result_loader,
+            return self._lookup_from_cache(
+                cache_key=cache_key,
                 expected_settings=expected_settings,
+                validated_speed=validated_speed,
+                chunks_len=len(chunks),
+                on_progress=on_progress,
             )
-            if cached is not None:
-                cached_bytes, cached_res = cached
-                if (
-                    cached_res.alignment_mode != "piper-phoneme-duration"
-                    and self.supports_word_alignments
-                ):
-                    return None
-                if on_progress is not None:
-                    on_progress(len(chunks), len(chunks))
-                hit_res = replace(cached_res, synthesis_time_sec=0.0, rtf=0.0, cache_hit=True)
-                return cached_bytes, hit_res
-            return None
 
         hit = _lookup_cache()
         if hit is not None:

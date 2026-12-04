@@ -216,6 +216,75 @@ class TestPiperFastAPI(unittest.TestCase):
             self.assertGreaterEqual(mdata["audio_cache"]["hits"], 1)
             self.assertNotIn(":\\", metrics.text)
 
+    def test_cache_hit_bypasses_blocked_worker(self) -> None:
+        import concurrent.futures
+        import threading
+        import time
+        from unittest.mock import patch
+        from src.tts_engine import OfflinePiperEngine
+
+        entered_slow = threading.Event()
+        release_slow = threading.Event()
+        orig_synthesize = OfflinePiperEngine.synthesize_to_bytes
+
+        def guarded_synthesize(self_eng, *args, **kwargs):
+            text_arg = kwargs.get("text", args[0] if args else "")
+            if text_arg == "SLOW_BLOCKING_JOB":
+                entered_slow.set()
+                release_slow.wait(timeout=5.0)
+            return orig_synthesize(self_eng, *args, **kwargs)
+
+        with TestClient(self.app) as client:
+            warm = client.post("/api/tts", json={"text": "Warm fast-path sentence."})
+            self.assertEqual(warm.status_code, 200)
+            self.assertEqual(warm.headers.get("x-cache"), "MISS")
+
+            with patch.object(OfflinePiperEngine, "synthesize_to_bytes", guarded_synthesize):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                    slow_future = pool.submit(
+                        client.post, "/api/tts", json={"text": "SLOW_BLOCKING_JOB"}
+                    )
+                    self.assertTrue(
+                        entered_slow.wait(timeout=3.0),
+                        "Slow job did not enter worker thread",
+                    )
+                    try:
+                        t0 = time.perf_counter()
+                        fast_hit = client.post(
+                            "/api/tts", json={"text": "Warm fast-path sentence."}
+                        )
+                        hit_ms = (time.perf_counter() - t0) * 1000.0
+                        self.assertEqual(fast_hit.status_code, 200)
+                        self.assertEqual(fast_hit.headers.get("x-cache"), "HIT")
+                        self.assertEqual(fast_hit.content, warm.content)
+                        self.assertLess(hit_ms, 500.0)
+                    finally:
+                        release_slow.set()
+                    slow_res = slow_future.result(timeout=10.0)
+                    self.assertEqual(slow_res.status_code, 200)
+
+    def test_tts_jobs_pagination_limit_and_offset(self) -> None:
+        with TestClient(self.app) as client:
+            job_ids = []
+            for idx in range(3):
+                resp = client.post(
+                    "/api/tts/jobs",
+                    json={"text": f"Paginated background job {idx}."},
+                )
+                self.assertEqual(resp.status_code, 202)
+                job_ids.append(resp.json()["job_id"])
+
+            page_zero = client.get("/api/tts/jobs?limit=2&offset=0")
+            self.assertEqual(page_zero.status_code, 200)
+            p0_ids = [item["job_id"] for item in page_zero.json()["jobs"]]
+            self.assertEqual(len(p0_ids), 2)
+
+            page_two = client.get("/api/tts/jobs?limit=2&offset=2")
+            self.assertEqual(page_two.status_code, 200)
+            p2_ids = [item["job_id"] for item in page_two.json()["jobs"]]
+            self.assertGreaterEqual(len(p2_ids), 1)
+            self.assertTrue(set(p0_ids).isdisjoint(set(p2_ids)))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

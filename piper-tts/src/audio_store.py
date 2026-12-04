@@ -370,6 +370,9 @@ class SynthesisAudioCache:
         self._lock = threading.Lock()
         self._entries: OrderedDict[str, CachedSynthesisOutput] = OrderedDict()
         self._total_bytes = 0
+        self._disk_index: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._disk_total_bytes = 0
+        self._disk_index_initialized = False
         self.hits = 0
         self.misses = 0
         self.corruptions_detected = 0
@@ -377,7 +380,7 @@ class SynthesisAudioCache:
         self.settings_mismatches = 0
         if self._disk_cache_dir is not None:
             cleanup_orphaned_temps(self._disk_cache_dir)
-            self.purge_expired()
+            self._rebuild_disk_index()
 
     @property
     def disk_cache_enabled(self) -> bool:
@@ -464,10 +467,11 @@ class SynthesisAudioCache:
                     pass
         return freed
 
-    def _delete_disk_key(self, key: str) -> None:
+    def _delete_disk_key(self, key: str) -> int:
         paths = self._disk_paths(key)
         if paths is not None:
-            self._unlink_pair(paths[0], paths[1])
+            return self._unlink_pair(paths[0], paths[1])
+        return 0
 
     def _purge_expired_locked(self, now_mono: float) -> int:
         expired = [
@@ -480,6 +484,22 @@ class SynthesisAudioCache:
             self._total_bytes = max(0, self._total_bytes - len(removed.wav_bytes))
             self.expirations += 1
         return len(expired)
+
+    def _remove_disk_index_locked(self, key: str) -> None:
+        prev = self._disk_index.pop(key, None)
+        if prev is not None:
+            self._disk_total_bytes = max(0, self._disk_total_bytes - prev[0])
+
+    def _evict_excess_disk_locked(self) -> list[str]:
+        evict_keys: list[str] = []
+        while self._disk_index and (
+            len(self._disk_index) > self._max_disk_items
+            or self._disk_total_bytes > self._max_disk_bytes
+        ):
+            evict_key, (evict_size, _exp) = self._disk_index.popitem(last=False)
+            self._disk_total_bytes = max(0, self._disk_total_bytes - evict_size)
+            evict_keys.append(evict_key)
+        return evict_keys
 
     def _remember_in_memory_locked(
         self,
@@ -515,40 +535,78 @@ class SynthesisAudioCache:
         self._entries[key] = item
         self._total_bytes += size
 
-    def _enforce_disk_budget(self) -> None:
+    def _rebuild_disk_index(self) -> dict[str, int]:
+        """Reconcile orphan/expired disk files once and build an O(1) LRU index."""
         if self._disk_cache_dir is None or not self._disk_cache_dir.is_dir():
-            return
+            with self._lock:
+                self._disk_index.clear()
+                self._disk_total_bytes = 0
+                self._disk_index_initialized = True
+            return {"cleared_disk_entries": 0, "freed_bytes": 0}
+
+        now_epoch = time.time()
+        cleared_disk = 0
+        freed_bytes = 0
+        expirations_added = 0
+        candidates: list[tuple[int, str, int, float]] = []
+
         try:
-            # First remove orphan .meta.json files missing a backing .wav
-            for meta in self._disk_cache_dir.glob("*.meta.json"):
+            for meta in list(self._disk_cache_dir.glob("*.meta.json")):
                 if meta.name.endswith(".tmp.json"):
                     continue
                 stem = meta.name[: -len(".meta.json")]
-                if not (self._disk_cache_dir / f"{stem}.wav").is_file():
-                    try:
-                        meta.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-
-            wav_files = sorted(
-                (p for p in self._disk_cache_dir.glob("*.wav") if not p.name.endswith(".tmp.wav")),
-                key=lambda p: p.stat().st_mtime_ns,
-            )
-            total = sum(p.stat().st_size for p in wav_files if p.is_file())
-            count = len(wav_files)
-            for oldest in wav_files:
-                if total <= self._max_disk_bytes and count <= self._max_disk_items:
-                    break
-                try:
-                    size = oldest.stat().st_size
-                    oldest.unlink(missing_ok=True)
-                    Path(f"{oldest.with_suffix('')}.meta.json").unlink(missing_ok=True)
-                    total = max(0, total - size)
-                    count = max(0, count - 1)
-                except OSError:
+                wav_path = self._disk_cache_dir / f"{stem}.wav"
+                if not _CACHE_KEY_RE.match(stem) or not wav_path.is_file():
+                    freed_bytes += self._unlink_pair(wav_path if wav_path.is_file() else None, meta)
                     continue
+                try:
+                    meta_payload = json.loads(meta.read_text(encoding="utf-8"))
+                    created_epoch = float(meta_payload.get("created_epoch", 0.0))
+                    expires_epoch = float(
+                        meta_payload.get("expires_epoch")
+                        or (created_epoch + self._disk_ttl_seconds)
+                    )
+                    if now_epoch >= expires_epoch:
+                        freed_bytes += self._unlink_pair(wav_path, meta)
+                        cleared_disk += 1
+                        expirations_added += 1
+                        continue
+                    w_stat = wav_path.stat()
+                    candidates.append((w_stat.st_mtime_ns, stem, w_stat.st_size, expires_epoch))
+                except Exception:
+                    freed_bytes += self._unlink_pair(wav_path, meta)
+                    cleared_disk += 1
+                    expirations_added += 1
+
+            # Also sweep any orphan .wav files missing their .meta.json pair
+            for wav_path in list(self._disk_cache_dir.glob("*.wav")):
+                if wav_path.name.endswith(".tmp.wav"):
+                    continue
+                stem = wav_path.stem
+                meta_path = self._disk_cache_dir / f"{stem}.meta.json"
+                if not _CACHE_KEY_RE.match(stem) or not meta_path.is_file():
+                    freed_bytes += self._unlink_pair(wav_path, meta_path if meta_path.is_file() else None)
         except OSError:
             pass
+
+        candidates.sort(key=lambda entry: entry[0])
+        new_index: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        total_bytes = 0
+        for _mtime, stem, size_bytes, expires_epoch in candidates:
+            new_index[stem] = (size_bytes, expires_epoch)
+            total_bytes += size_bytes
+
+        with self._lock:
+            self._disk_index = new_index
+            self._disk_total_bytes = total_bytes
+            self._disk_index_initialized = True
+            self.expirations += expirations_added
+            evict_keys = self._evict_excess_disk_locked()
+
+        for k in evict_keys:
+            freed_bytes += self._delete_disk_key(k)
+
+        return {"cleared_disk_entries": cleared_disk, "freed_bytes": freed_bytes}
 
     def _serialize_result(self, result: Any) -> dict[str, Any]:
         if is_dataclass(result):
@@ -573,6 +631,7 @@ class SynthesisAudioCache:
             return
         wav_path, meta_path = paths
         now_epoch = time.time()
+        expires_epoch = now_epoch + self._disk_ttl_seconds
         try:
             self._disk_cache_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
@@ -588,7 +647,7 @@ class SynthesisAudioCache:
 
             payload = {
                 "created_epoch": now_epoch,
-                "expires_epoch": now_epoch + self._disk_ttl_seconds,
+                "expires_epoch": expires_epoch,
                 "wav_sha256": wav_sha256,
                 "size_bytes": len(wav_bytes),
                 "settings": dict(settings) if settings is not None else {},
@@ -605,7 +664,14 @@ class SynthesisAudioCache:
                 tmp_meta.write(json.dumps(payload))
                 tmp_meta_path = Path(tmp_meta.name)
             os.replace(tmp_meta_path, meta_path)
-            self._enforce_disk_budget()
+            with self._lock:
+                self._disk_index_initialized = True
+                self._remove_disk_index_locked(key)
+                self._disk_index[key] = (len(wav_bytes), expires_epoch)
+                self._disk_total_bytes += len(wav_bytes)
+                evict_keys = self._evict_excess_disk_locked()
+            for evict_key in evict_keys:
+                self._delete_disk_key(evict_key)
         except OSError:
             pass
 
@@ -631,11 +697,14 @@ class SynthesisAudioCache:
                 if not ok:
                     self._entries.pop(key, None)
                     self._total_bytes = max(0, self._total_bytes - len(item.wav_bytes))
+                    self._remove_disk_index_locked(key)
                     self.corruptions_detected += 1
                     self._delete_disk_key(key)
                     self.misses += 1
                     return None
                 self._entries.move_to_end(key)
+                if key in self._disk_index:
+                    self._disk_index.move_to_end(key)
                 self.hits += 1
                 return item.wav_bytes, item.result
 
@@ -649,6 +718,7 @@ class SynthesisAudioCache:
                 # Orphan file left by partial failure/tampering -> treat as corrupt & remove
                 self._unlink_pair(wav_path if has_wav else None, meta_path if has_meta else None)
                 with self._lock:
+                    self._remove_disk_index_locked(key)
                     self.corruptions_detected += 1
                     self.misses += 1
                 return None
@@ -666,6 +736,7 @@ class SynthesisAudioCache:
                     if time.time() >= expires_epoch:
                         self._unlink_pair(wav_path, meta_path)
                         with self._lock:
+                            self._remove_disk_index_locked(key)
                             self.expirations += 1
                             self.misses += 1
                         return None
@@ -692,16 +763,13 @@ class SynthesisAudioCache:
                     if not ok:
                         self._unlink_pair(wav_path, meta_path)
                         with self._lock:
+                            self._remove_disk_index_locked(key)
                             self.corruptions_detected += 1
                             self.misses += 1
                         return None
 
                     rebuilt = result_loader(raw_res)
                     wav_sha = str(expected_sha) if expected_sha else hashlib.sha256(wav_bytes).hexdigest()
-                    try:
-                        os.utime(wav_path, None)  # Update mtime for true disk LRU eviction
-                    except OSError:
-                        pass
                     with self._lock:
                         self._remember_in_memory_locked(
                             key,
@@ -711,11 +779,18 @@ class SynthesisAudioCache:
                             wav_sha256=wav_sha,
                             settings=stored_settings if isinstance(stored_settings, dict) else {},
                         )
+                        if key in self._disk_index:
+                            self._disk_index.move_to_end(key)
+                        else:
+                            self._disk_index_initialized = True
+                            self._disk_index[key] = (len(wav_bytes), expires_epoch)
+                            self._disk_total_bytes += len(wav_bytes)
                         self.hits += 1
                     return wav_bytes, rebuilt
                 except Exception:
                     self._unlink_pair(wav_path, meta_path)
                     with self._lock:
+                        self._remove_disk_index_locked(key)
                         self.corruptions_detected += 1
 
         with self._lock:
@@ -753,58 +828,47 @@ class SynthesisAudioCache:
         self._write_disk_entry(key, wav_bytes, result, wav_sha256=wav_sha256, settings=settings)
 
     def purge_expired(self) -> dict[str, int]:
-        """Sweep expired cached entries from both memory and local disk."""
+        """Sweep expired cached entries from memory and from the in-memory disk index."""
         now_mono = time.monotonic()
         with self._lock:
             cleared_memory = self._purge_expired_locked(now_mono)
 
-        cleared_disk = 0
-        freed_bytes = 0
-        if self._disk_cache_dir is not None and self._disk_cache_dir.is_dir():
-            now_epoch = time.time()
-            for meta_path in list(self._disk_cache_dir.glob("*.meta.json")):
-                if meta_path.name.endswith(".tmp.json"):
-                    continue
-                stem = meta_path.name[: -len(".meta.json")]
-                wav_path = self._disk_cache_dir / f"{stem}.wav"
-                expired_or_bad = False
-                try:
-                    meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
-                    created_epoch = float(meta_payload.get("created_epoch", 0.0))
-                    expires_epoch = float(
-                        meta_payload.get("expires_epoch")
-                        or (created_epoch + self._disk_ttl_seconds)
-                    )
-                    if now_epoch >= expires_epoch:
-                        expired_or_bad = True
-                except Exception:
-                    expired_or_bad = True
+        if self._disk_cache_dir is None or not self._disk_cache_dir.is_dir():
+            return {
+                "cleared_memory_entries": cleared_memory,
+                "cleared_disk_entries": 0,
+                "freed_bytes": 0,
+            }
 
-                if expired_or_bad or not wav_path.is_file():
-                    freed_bytes += self._unlink_pair(wav_path if wav_path.is_file() else None, meta_path)
-                    cleared_disk += 1
-                    with self._lock:
-                        self.expirations += 1
+        if not self._disk_index_initialized:
+            disk_res = self._rebuild_disk_index()
+            return {
+                "cleared_memory_entries": cleared_memory,
+                "cleared_disk_entries": disk_res["cleared_disk_entries"],
+                "freed_bytes": disk_res["freed_bytes"],
+            }
+
+        now_epoch = time.time()
+        with self._lock:
+            expired_keys = [
+                k for k, (_sz, exp) in self._disk_index.items() if now_epoch >= exp
+            ]
+            for k in expired_keys:
+                self._remove_disk_index_locked(k)
+            self.expirations += len(expired_keys)
+
+        freed_bytes = 0
+        for k in expired_keys:
+            freed_bytes += self._delete_disk_key(k)
 
         return {
             "cleared_memory_entries": cleared_memory,
-            "cleared_disk_entries": cleared_disk,
+            "cleared_disk_entries": len(expired_keys),
             "freed_bytes": freed_bytes,
         }
 
     def stats(self) -> dict[str, Any]:
         self.purge_expired()
-        disk_entries = 0
-        disk_bytes = 0
-        if self._disk_cache_dir is not None and self._disk_cache_dir.is_dir():
-            for wav_file in self._disk_cache_dir.glob("*.wav"):
-                if wav_file.is_file() and not wav_file.name.endswith(".tmp.wav"):
-                    try:
-                        disk_bytes += wav_file.stat().st_size
-                        disk_entries += 1
-                    except OSError:
-                        pass
-
         with self._lock:
             return {
                 "enabled": True,
@@ -813,8 +877,8 @@ class SynthesisAudioCache:
                 "memory_bytes": self._total_bytes,
                 "max_memory_items": self._max_items,
                 "max_memory_bytes": self._max_total_bytes,
-                "disk_entries": disk_entries,
-                "disk_bytes": disk_bytes,
+                "disk_entries": len(self._disk_index),
+                "disk_bytes": self._disk_total_bytes,
                 "max_disk_items": self._max_disk_items,
                 "max_disk_bytes": self._max_disk_bytes,
                 "hits": self.hits,
@@ -842,6 +906,10 @@ class SynthesisAudioCache:
             self._total_bytes = 0
             self.hits = 0
             self.misses = 0
+            if include_disk:
+                self._disk_index.clear()
+                self._disk_total_bytes = 0
+                self._disk_index_initialized = True
 
         cleared_disk = 0
         freed_disk = 0

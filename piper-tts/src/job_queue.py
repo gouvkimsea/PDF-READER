@@ -143,11 +143,13 @@ class BackgroundTTSJobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
-    def list_jobs(self, limit: int = 50) -> list[TTSJobRecord]:
+    def list_jobs(self, limit: int = 50, offset: int = 0) -> list[TTSJobRecord]:
         with self._lock:
             records = list(self._jobs.values())
         records.reverse()
-        return records[: max(1, limit)]
+        start = max(0, int(offset))
+        count = max(1, int(limit))
+        return records[start : start + count]
 
     def cancel(self, job_id: str) -> Optional[TTSJobRecord]:
         with self._lock:

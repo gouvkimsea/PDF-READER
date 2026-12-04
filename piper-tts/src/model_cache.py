@@ -86,46 +86,81 @@ class CachedVoiceEntry:
     active_leases: int = 0
 
 
+_MODEL_VERSION_CACHE_LOCK = threading.Lock()
+_MODEL_VERSION_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int, int], str]] = {}
+
+
 def compute_model_version(model_path: Path, config_path: Path) -> str:
     """
     Compute a deterministic, offline fingerprint of both the .onnx binary and .onnx.json config.
 
-    Hashes file size + head/tail 64 KB chunks of the .onnx weights plus full config bytes so
-    model updates or configuration edits invalidate audio caches automatically in <1 ms.
+    Memoized by (mtime_ns, size) of both files so repeated requests avoid re-reading 128 KB + JSON
+    while automatically invalidating whenever either file changes.
     """
-    h = hashlib.sha256()
     resolved_model = Path(model_path)
     resolved_config = Path(config_path)
+
+    try:
+        m_st = resolved_model.stat()
+        m_sig = (int(m_st.st_mtime_ns), int(m_st.st_size))
+    except OSError:
+        m_st = None
+        m_sig = (-1, -1)
+
+    try:
+        c_st = resolved_config.stat()
+        c_sig = (int(c_st.st_mtime_ns), int(c_st.st_size))
+    except OSError:
+        c_sig = (-1, -1)
+
+    cache_key = (str(resolved_model), str(resolved_config))
+    full_sig = (m_sig[0], m_sig[1], c_sig[0], c_sig[1])
+    with _MODEL_VERSION_CACHE_LOCK:
+        cached = _MODEL_VERSION_CACHE.get(cache_key)
+        if cached is not None and cached[0] == full_sig:
+            return cached[1]
+
+    h = hashlib.sha256()
     piper_ver = ""
 
-    try:
-        st = resolved_model.stat()
-        h.update(f"onnx:{st.st_size}:".encode("utf-8"))
-        sample_bytes = 65536
-        with resolved_model.open("rb") as fh:
-            head = fh.read(sample_bytes)
-            h.update(head)
-            if st.st_size > sample_bytes:
-                fh.seek(max(0, st.st_size - sample_bytes))
-                h.update(fh.read(sample_bytes))
-    except OSError:
+    if m_st is not None:
+        try:
+            h.update(f"onnx:{m_st.st_size}:".encode("utf-8"))
+            sample_bytes = 65536
+            with resolved_model.open("rb") as fh:
+                head = fh.read(sample_bytes)
+                h.update(head)
+                if m_st.st_size > sample_bytes:
+                    fh.seek(max(0, m_st.st_size - sample_bytes))
+                    h.update(fh.read(sample_bytes))
+        except OSError:
+            h.update(b"onnx:missing:")
+    else:
         h.update(b"onnx:missing:")
 
-    try:
-        cfg_bytes = resolved_config.read_bytes()
-        h.update(b"|cfg:")
-        h.update(cfg_bytes)
+    if c_sig != (-1, -1):
         try:
-            cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
-            if isinstance(cfg_obj, dict) and cfg_obj.get("piper_version"):
-                piper_ver = str(cfg_obj["piper_version"]).strip()
-        except Exception:
-            pass
-    except OSError:
+            cfg_bytes = resolved_config.read_bytes()
+            h.update(b"|cfg:")
+            h.update(cfg_bytes)
+            try:
+                cfg_obj = json.loads(cfg_bytes.decode("utf-8"))
+                if isinstance(cfg_obj, dict) and cfg_obj.get("piper_version"):
+                    piper_ver = str(cfg_obj["piper_version"]).strip()
+            except Exception:
+                pass
+        except OSError:
+            h.update(b"|cfg:missing")
+    else:
         h.update(b"|cfg:missing")
 
     digest = h.hexdigest()[:16]
-    return f"{piper_ver}-{digest}" if piper_ver else f"v-{digest}"
+    version = f"{piper_ver}-{digest}" if piper_ver else f"v-{digest}"
+    with _MODEL_VERSION_CACHE_LOCK:
+        if len(_MODEL_VERSION_CACHE) >= 64:
+            _MODEL_VERSION_CACHE.clear()
+        _MODEL_VERSION_CACHE[cache_key] = (full_sig, version)
+    return version
 
 
 class InferenceConcurrencyLimiter:

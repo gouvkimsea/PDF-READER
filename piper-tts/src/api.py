@@ -1249,19 +1249,11 @@ def create_app(
             f"{prep_cfg.fingerprint()}|{payload.text.strip()}"
         )
 
-        def _run() -> tuple[bytes, int, float, bool, str, str, list[dict[str, Any]]]:
-            started = time.perf_counter()
-            engine = _get_engine(voice_id)
-            wav_bytes, result = engine.synthesize_to_bytes(
-                text=payload.text,
-                speed=payload.speed,
-                speaker_id=payload.speaker_id,
-                sentence_pause_ms=payload.sentence_pause_ms,
-                paragraph_pause_ms=payload.paragraph_pause_ms,
-                preprocessing=prep_cfg,
-                cancel_event=cancel_event,
-            )
-            elapsed_ms = (time.perf_counter() - started) * 1000.0
+        def _finish_result(
+            wav_bytes: bytes,
+            result: Any,
+            elapsed_ms: float,
+        ) -> tuple[bytes, int, float, bool, str, str, list[dict[str, Any]]]:
             _record_synth_metric(
                 elapsed_ms,
                 result.audio_duration_sec,
@@ -1279,34 +1271,80 @@ def create_app(
                 list(result.word_timestamps),
             )
 
-        fut = service.submit(
-            _run,
-            cancel_event=cancel_event,
-            priority=req_priority,
-            dedupe_key=dedupe_key if cancel_event is None else None,
-            document_id=payload.document_id,
-        )
-        async_fut = asyncio.wrap_future(fut)
+        def _try_cached_lookup() -> Optional[
+            tuple[bytes, int, float, bool, str, str, list[dict[str, Any]]]
+        ]:
+            started = time.perf_counter()
+            engine = _get_engine(voice_id)
+            cached = engine.lookup_cached_bytes(
+                text=payload.text,
+                speed=payload.speed,
+                speaker_id=payload.speaker_id,
+                sentence_pause_ms=payload.sentence_pause_ms,
+                paragraph_pause_ms=payload.paragraph_pause_ms,
+                preprocessing=prep_cfg,
+            )
+            if cached is None:
+                return None
+            wav_bytes, result = cached
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            return _finish_result(wav_bytes, result, elapsed_ms)
 
-        # Cancel background/prefetch tasks promptly if client aborts HTTP request
-        while not async_fut.done():
-            done, _pending = await asyncio.wait({async_fut}, timeout=0.1)
-            if done:
-                break
-            if cancel_event is not None and await request.is_disconnected():
-                cancel_event.set()
-                fut.cancel()
-                break
+        fast_hit = await run_in_threadpool(_try_cached_lookup)
+        if fast_hit is not None:
+            (
+                wav_bytes,
+                sample_rate,
+                duration_sec,
+                cache_hit,
+                resolved_version,
+                alignment_mode,
+                word_timestamps,
+            ) = fast_hit
+        else:
+            def _run() -> tuple[bytes, int, float, bool, str, str, list[dict[str, Any]]]:
+                started = time.perf_counter()
+                engine = _get_engine(voice_id)
+                wav_bytes, result = engine.synthesize_to_bytes(
+                    text=payload.text,
+                    speed=payload.speed,
+                    speaker_id=payload.speaker_id,
+                    sentence_pause_ms=payload.sentence_pause_ms,
+                    paragraph_pause_ms=payload.paragraph_pause_ms,
+                    preprocessing=prep_cfg,
+                    cancel_event=cancel_event,
+                )
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return _finish_result(wav_bytes, result, elapsed_ms)
 
-        (
-            wav_bytes,
-            sample_rate,
-            duration_sec,
-            cache_hit,
-            resolved_version,
-            alignment_mode,
-            word_timestamps,
-        ) = await async_fut
+            fut = service.submit(
+                _run,
+                cancel_event=cancel_event,
+                priority=req_priority,
+                dedupe_key=dedupe_key if cancel_event is None else None,
+                document_id=payload.document_id,
+            )
+            async_fut = asyncio.wrap_future(fut)
+
+            # Cancel background/prefetch tasks promptly if client aborts HTTP request
+            while not async_fut.done():
+                done, _pending = await asyncio.wait({async_fut}, timeout=0.1)
+                if done:
+                    break
+                if cancel_event is not None and await request.is_disconnected():
+                    cancel_event.set()
+                    fut.cancel()
+                    break
+
+            (
+                wav_bytes,
+                sample_rate,
+                duration_sec,
+                cache_hit,
+                resolved_version,
+                alignment_mode,
+                word_timestamps,
+            ) = await async_fut
 
         return (
             (
@@ -1615,8 +1653,11 @@ def create_app(
         tags=["Background Jobs"],
         summary="List recent and active background TTS generation jobs",
     )
-    async def list_tts_jobs(limit: int = Query(default=25, ge=1, le=200)) -> dict[str, Any]:
-        records = job_manager.list_jobs(limit=limit)
+    async def list_tts_jobs(
+        limit: int = Query(default=25, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=10_000),
+    ) -> dict[str, Any]:
+        records = job_manager.list_jobs(limit=limit, offset=offset)
         items = [_to_job_response(rec).model_dump() for rec in records]
         return {"count": len(items), "jobs": items}
 
