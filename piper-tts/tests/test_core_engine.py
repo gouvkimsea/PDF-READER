@@ -261,6 +261,34 @@ class TestOfflinePiperEngine(unittest.TestCase):
         self.assertGreater(res.peak_amplitude, 5000)
         self.assertLess(res.peak_amplitude, 32767)
 
+    def test_broadcast_mastering_balances_rms_caps_peaks_and_fades_edges(self) -> None:
+        import numpy as np
+
+        sr = 22050
+        t = np.linspace(0.0, 0.5, sr // 2, endpoint=False, dtype=np.float32)
+        # Simulate soft quiet speech with DC offset and a sharp plosive spike
+        quiet = 0.08 * np.sin(2.0 * np.pi * 220.0 * t) + 0.03
+        quiet[2000] = 0.95
+        mastered_quiet = OfflinePiperEngine._master_voice_audio(quiet, sr)
+
+        loud = 0.45 * np.sin(2.0 * np.pi * 220.0 * t) - 0.02
+        mastered_loud = OfflinePiperEngine._master_voice_audio(loud, sr)
+
+        # Boundary samples start/end near zero via 5 ms cosine fades
+        self.assertLessEqual(abs(int(mastered_quiet[0])), 2)
+        self.assertLessEqual(abs(int(mastered_quiet[-1])), 2)
+        self.assertLessEqual(abs(int(mastered_loud[0])), 2)
+        self.assertLessEqual(abs(int(mastered_loud[-1])), 2)
+
+        # Peak strictly limited below int16 max (no hard clipping)
+        self.assertLess(int(np.max(np.abs(mastered_quiet))), 32767)
+        self.assertLess(int(np.max(np.abs(mastered_loud))), 32767)
+
+        # Quiet and loud inputs converge closely on target narration RMS
+        q_rms = float(np.sqrt(np.mean((mastered_quiet.astype(np.float32) / 32767.0) ** 2)))
+        l_rms = float(np.sqrt(np.mean((mastered_loud.astype(np.float32) / 32767.0) ** 2)))
+        self.assertLess(abs(q_rms - l_rms), 0.03)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

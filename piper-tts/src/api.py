@@ -6,6 +6,7 @@ import asyncio
 import base64
 import ctypes
 from ctypes import wintypes
+import json
 import os
 import re
 import threading
@@ -20,7 +21,7 @@ import onnxruntime as ort
 from fastapi import FastAPI, HTTPException, Query, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
@@ -1477,6 +1478,193 @@ def create_app(
             cache_hit=cache_hit,
             alignment_mode=alignment_mode,
             word_timestamps=[WordTimestampItem(**wt) for wt in word_timestamps],
+        )
+
+    @app.post(
+        "/api/tts/stream",
+        tags=["Synthesis"],
+        summary="Stream synthesized speech chunks progressively as NDJSON (reduces Time-To-First-Audio)",
+        responses={
+            200: {
+                "description": "Newline-delimited JSON objects containing ordered per-chunk base64 WAV audio",
+                "content": {"application/x-ndjson": {}},
+            },
+            400: {"model": ErrorResponse},
+            404: {"model": ErrorResponse},
+            413: {"model": ErrorResponse},
+            422: {"model": ErrorResponse},
+        },
+    )
+    async def synthesize_speech_stream(payload: TTSRequest, request: Request) -> Response:
+        voice_id, voice_version, detected_lang, rejection = await run_in_threadpool(
+            _resolve_request_voice_with_language,
+            payload,
+        )
+        if rejection is not None or voice_id is None:
+            return rejection  # type: ignore[return-value]
+
+        priority_map = {
+            "high": PRIORITY_HIGH,
+            "normal": PRIORITY_NORMAL,
+            "low": PRIORITY_LOW,
+        }
+        req_priority = priority_map.get(payload.priority, PRIORITY_HIGH)
+        if req_priority == PRIORITY_HIGH and payload.document_id:
+            service.cancel_tasks(
+                exclude_document_id=payload.document_id,
+                priority_min=PRIORITY_NORMAL,
+            )
+
+        prep_cfg = _to_preprocessor_config(payload.preprocessing)
+
+        def _format_stream_chunk(chunk_item: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "chunk_index": int(chunk_item["chunk_index"]),
+                "total_chunks": int(chunk_item["total_chunks"]),
+                "text": str(chunk_item["text"]),
+                "audio_base64": base64.b64encode(chunk_item["wav_bytes"]).decode("ascii"),
+                "sample_rate": int(chunk_item["sample_rate"]),
+                "audio_duration_sec": round(float(chunk_item["audio_duration_sec"]), 4),
+                "voice_id": voice_id,
+                "model_version": str(chunk_item.get("model_version") or voice_version),
+                "alignment_mode": str(chunk_item.get("alignment_mode") or "sentence-only"),
+                "word_timestamps": list(chunk_item.get("word_timestamps") or []),
+                "cache_hit": bool(chunk_item.get("cache_hit", False)),
+            }
+
+        def _lookup_cached_stream() -> Optional[tuple[dict[str, Any], float]]:
+            started = time.perf_counter()
+            engine = _get_engine(voice_id)
+            hit = engine.lookup_cached_bytes(
+                text=payload.text,
+                speed=payload.speed,
+                speaker_id=payload.speaker_id,
+                sentence_pause_ms=payload.sentence_pause_ms,
+                paragraph_pause_ms=payload.paragraph_pause_ms,
+                preprocessing=prep_cfg,
+            )
+            if hit is None:
+                return None
+            wav_bytes, res = hit
+            elapsed_ms = (time.perf_counter() - started) * 1000.0
+            _record_synth_metric(
+                elapsed_ms,
+                res.audio_duration_sec,
+                True,
+                voice_id,
+                len(payload.text),
+            )
+            return (
+                _format_stream_chunk(
+                    {
+                        "chunk_index": 0,
+                        "total_chunks": 1,
+                        "text": payload.text,
+                        "wav_bytes": wav_bytes,
+                        "sample_rate": res.sample_rate,
+                        "audio_duration_sec": res.audio_duration_sec,
+                        "word_timestamps": list(res.word_timestamps),
+                        "alignment_mode": res.alignment_mode,
+                        "model_version": res.model_version or voice_version,
+                        "cache_hit": True,
+                    }
+                ),
+                res.audio_duration_sec,
+            )
+
+        cached_stream = await run_in_threadpool(_lookup_cached_stream)
+        base_headers = {
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "X-Voice-Id": voice_id,
+            "X-Model-Version": voice_version,
+            "X-Detected-Language": detected_lang.language_code,
+        }
+        if cached_stream is not None:
+            single_chunk, _dur = cached_stream
+            line = (json.dumps(single_chunk, separators=(",", ":")) + "\n").encode("utf-8")
+            return Response(
+                content=line,
+                media_type="application/x-ndjson",
+                headers={**base_headers, "X-Cache": "HIT"},
+            )
+
+        loop = asyncio.get_running_loop()
+        chunk_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+        cancel_event = threading.Event()
+
+        def _stream_worker() -> None:
+            started = time.perf_counter()
+            total_audio_sec = 0.0
+            any_cache_hit = False
+            try:
+                engine = _get_engine(voice_id)
+                for chunk_item in engine.iter_synthesized_chunks(
+                    text=payload.text,
+                    speed=payload.speed,
+                    speaker_id=payload.speaker_id,
+                    sentence_pause_ms=payload.sentence_pause_ms,
+                    paragraph_pause_ms=payload.paragraph_pause_ms,
+                    preprocessing=prep_cfg,
+                    cancel_event=cancel_event,
+                ):
+                    total_audio_sec += float(chunk_item["audio_duration_sec"])
+                    any_cache_hit = any_cache_hit or bool(chunk_item.get("cache_hit", False))
+                    formatted = _format_stream_chunk(chunk_item)
+                    loop.call_soon_threadsafe(chunk_queue.put_nowait, ("chunk", formatted))
+
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                _record_synth_metric(
+                    elapsed_ms,
+                    total_audio_sec,
+                    any_cache_hit,
+                    voice_id,
+                    len(payload.text),
+                )
+            except TTSCancelledError:
+                pass
+            except Exception as exc:
+                safe_err = sanitize_public_error(str(exc), "Streaming speech synthesis failed.")
+                loop.call_soon_threadsafe(chunk_queue.put_nowait, ("error", safe_err))
+            finally:
+                loop.call_soon_threadsafe(chunk_queue.put_nowait, ("done", None))
+
+        fut = service.submit(
+            _stream_worker,
+            cancel_event=cancel_event,
+            priority=req_priority,
+            document_id=payload.document_id,
+        )
+
+        async def _ndjson_stream():
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        cancel_event.set()
+                        fut.cancel()
+                        break
+                    try:
+                        kind, data = await asyncio.wait_for(chunk_queue.get(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        continue
+                    if kind == "chunk":
+                        yield (json.dumps(data, separators=(",", ":")) + "\n").encode("utf-8")
+                    elif kind == "error":
+                        yield (
+                            json.dumps({"error": data}, separators=(",", ":")) + "\n"
+                        ).encode("utf-8")
+                        break
+                    elif kind == "done":
+                        break
+            finally:
+                if not fut.done():
+                    cancel_event.set()
+                    fut.cancel()
+
+        return StreamingResponse(
+            _ndjson_stream(),
+            media_type="application/x-ndjson",
+            headers={**base_headers, "X-Cache": "MISS"},
         )
 
     @app.post(

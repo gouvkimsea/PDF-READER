@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import tempfile
 import threading
 import time
@@ -365,9 +366,15 @@ class SynthesisAudioCache:
             ),
         )
         self._disk_cache_dir = Path(disk_cache_dir).resolve() if disk_cache_dir else None
+        self._index_db_path = (
+            (self._disk_cache_dir / ".cache_index.sqlite3").resolve()
+            if self._disk_cache_dir is not None
+            else None
+        )
         self._max_disk_bytes = max(64 * 1024, max_disk_bytes)
         self._max_disk_items = max(1, max_disk_items)
         self._lock = threading.Lock()
+        self._db_lock = threading.Lock()
         self._entries: OrderedDict[str, CachedSynthesisOutput] = OrderedDict()
         self._total_bytes = 0
         self._disk_index: OrderedDict[str, tuple[int, float]] = OrderedDict()
@@ -501,6 +508,146 @@ class SynthesisAudioCache:
             evict_keys.append(evict_key)
         return evict_keys
 
+    def _open_index_conn(self) -> Optional[sqlite3.Connection]:
+        if self._index_db_path is None or self._disk_cache_dir is None:
+            return None
+        self._disk_cache_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._index_db_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=TRUNCATE")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS cache_entries (
+                key TEXT PRIMARY KEY,
+                size_bytes INTEGER NOT NULL,
+                expires_epoch REAL NOT NULL,
+                last_accessed_ns INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cache_lru ON cache_entries(last_accessed_ns ASC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cache_exp ON cache_entries(expires_epoch ASC)"
+        )
+        return conn
+
+    def _reset_corrupt_index_db_locked(self) -> None:
+        if self._index_db_path is None:
+            return
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(f"{self._index_db_path}{suffix}")
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _db_upsert_entries(self, rows: list[tuple[str, int, float, int]]) -> None:
+        if not rows or self._index_db_path is None:
+            return
+        with self._db_lock:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._open_index_conn()
+                if conn is None:
+                    return
+                with conn:
+                    conn.executemany(
+                        """
+                        INSERT OR REPLACE INTO cache_entries
+                            (key, size_bytes, expires_epoch, last_accessed_ns)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+            except sqlite3.Error:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    conn = None
+                self._reset_corrupt_index_db_locked()
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
+    def _db_touch_entry(self, key: str, accessed_ns: int) -> None:
+        if self._index_db_path is None:
+            return
+        with self._db_lock:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._open_index_conn()
+                if conn is None:
+                    return
+                with conn:
+                    conn.execute(
+                        "UPDATE cache_entries SET last_accessed_ns = ? WHERE key = ?",
+                        (accessed_ns, key),
+                    )
+            except sqlite3.Error:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
+    def _db_delete_keys(self, keys: list[str]) -> None:
+        if not keys or self._index_db_path is None:
+            return
+        with self._db_lock:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._open_index_conn()
+                if conn is None:
+                    return
+                with conn:
+                    conn.executemany(
+                        "DELETE FROM cache_entries WHERE key = ?",
+                        [(k,) for k in keys],
+                    )
+            except sqlite3.Error:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
+    def _db_clear(self) -> None:
+        if self._index_db_path is None:
+            return
+        with self._db_lock:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._open_index_conn()
+                if conn is None:
+                    return
+                with conn:
+                    conn.execute("DELETE FROM cache_entries")
+            except sqlite3.Error:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    conn = None
+                self._reset_corrupt_index_db_locked()
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
     def _remember_in_memory_locked(
         self,
         key: str,
@@ -536,7 +683,7 @@ class SynthesisAudioCache:
         self._total_bytes += size
 
     def _rebuild_disk_index(self) -> dict[str, int]:
-        """Reconcile orphan/expired disk files once and build an O(1) LRU index."""
+        """Reconcile orphan/expired disk files with SQLite index for O(1) warm boot."""
         if self._disk_cache_dir is None or not self._disk_cache_dir.is_dir():
             with self._lock:
                 self._disk_index.clear()
@@ -548,51 +695,131 @@ class SynthesisAudioCache:
         cleared_disk = 0
         freed_bytes = 0
         expirations_added = 0
-        candidates: list[tuple[int, str, int, float]] = []
 
+        wav_stems: set[str] = set()
+        meta_stems: set[str] = set()
         try:
-            for meta in list(self._disk_cache_dir.glob("*.meta.json")):
-                if meta.name.endswith(".tmp.json"):
-                    continue
-                stem = meta.name[: -len(".meta.json")]
-                wav_path = self._disk_cache_dir / f"{stem}.wav"
-                if not _CACHE_KEY_RE.match(stem) or not wav_path.is_file():
-                    freed_bytes += self._unlink_pair(wav_path if wav_path.is_file() else None, meta)
-                    continue
-                try:
-                    meta_payload = json.loads(meta.read_text(encoding="utf-8"))
-                    created_epoch = float(meta_payload.get("created_epoch", 0.0))
-                    expires_epoch = float(
-                        meta_payload.get("expires_epoch")
-                        or (created_epoch + self._disk_ttl_seconds)
-                    )
-                    if now_epoch >= expires_epoch:
-                        freed_bytes += self._unlink_pair(wav_path, meta)
-                        cleared_disk += 1
-                        expirations_added += 1
+            with os.scandir(self._disk_cache_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name.startswith(".cache_index.sqlite3"):
                         continue
-                    w_stat = wav_path.stat()
-                    candidates.append((w_stat.st_mtime_ns, stem, w_stat.st_size, expires_epoch))
-                except Exception:
-                    freed_bytes += self._unlink_pair(wav_path, meta)
-                    cleared_disk += 1
-                    expirations_added += 1
-
-            # Also sweep any orphan .wav files missing their .meta.json pair
-            for wav_path in list(self._disk_cache_dir.glob("*.wav")):
-                if wav_path.name.endswith(".tmp.wav"):
-                    continue
-                stem = wav_path.stem
-                meta_path = self._disk_cache_dir / f"{stem}.meta.json"
-                if not _CACHE_KEY_RE.match(stem) or not meta_path.is_file():
-                    freed_bytes += self._unlink_pair(wav_path, meta_path if meta_path.is_file() else None)
+                    if name.endswith(".tmp.wav") or name.endswith(".tmp.json"):
+                        try:
+                            freed_bytes += entry.stat().st_size
+                            os.unlink(entry.path)
+                        except OSError:
+                            pass
+                        continue
+                    if name.endswith(".wav"):
+                        stem = name[:-4]
+                        if _CACHE_KEY_RE.match(stem) and entry.is_file():
+                            wav_stems.add(stem)
+                        elif entry.is_file():
+                            try:
+                                freed_bytes += entry.stat().st_size
+                                os.unlink(entry.path)
+                            except OSError:
+                                pass
+                    elif name.endswith(".meta.json"):
+                        stem = name[: -len(".meta.json")]
+                        if _CACHE_KEY_RE.match(stem) and entry.is_file():
+                            meta_stems.add(stem)
+                        elif entry.is_file():
+                            try:
+                                freed_bytes += entry.stat().st_size
+                                os.unlink(entry.path)
+                            except OSError:
+                                pass
         except OSError:
             pass
 
-        candidates.sort(key=lambda entry: entry[0])
+        # Clean up any unpaired .wav or .meta.json files from crash/tampering
+        valid_stems = wav_stems & meta_stems
+        for orphan_wav in wav_stems - valid_stems:
+            freed_bytes += self._unlink_pair(self._disk_cache_dir / f"{orphan_wav}.wav", None)
+        for orphan_meta in meta_stems - valid_stems:
+            freed_bytes += self._unlink_pair(None, self._disk_cache_dir / f"{orphan_meta}.meta.json")
+
+        db_rows: list[tuple[str, int, float, int]] = []
+        with self._db_lock:
+            conn: Optional[sqlite3.Connection] = None
+            try:
+                conn = self._open_index_conn()
+                if conn is not None:
+                    db_rows = conn.execute(
+                        "SELECT key, size_bytes, expires_epoch, last_accessed_ns FROM cache_entries ORDER BY last_accessed_ns ASC"
+                    ).fetchall()
+            except sqlite3.Error:
+                db_rows = []
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+                    conn = None
+                self._reset_corrupt_index_db_locked()
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
+        indexed_rows: list[tuple[int, str, int, float]] = []
+        indexed_keys: set[str] = set()
+        stale_or_expired_db_keys: list[str] = []
+
+        for key, size_bytes, expires_epoch, last_accessed_ns in db_rows:
+            if key not in valid_stems:
+                stale_or_expired_db_keys.append(key)
+                continue
+            indexed_keys.add(key)
+            if now_epoch >= float(expires_epoch):
+                freed_bytes += self._unlink_pair(
+                    self._disk_cache_dir / f"{key}.wav",
+                    self._disk_cache_dir / f"{key}.meta.json",
+                )
+                cleared_disk += 1
+                expirations_added += 1
+                stale_or_expired_db_keys.append(key)
+                continue
+            indexed_rows.append((int(last_accessed_ns), str(key), int(size_bytes), float(expires_epoch)))
+
+        # Index any disk files not yet present in SQLite (first run / migration)
+        unindexed_db_rows: list[tuple[str, int, float, int]] = []
+        for stem in valid_stems - indexed_keys:
+            wav_path = self._disk_cache_dir / f"{stem}.wav"
+            meta_path = self._disk_cache_dir / f"{stem}.meta.json"
+            try:
+                meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+                created_epoch = float(meta_payload.get("created_epoch", 0.0))
+                expires_epoch = float(
+                    meta_payload.get("expires_epoch")
+                    or (created_epoch + self._disk_ttl_seconds)
+                )
+                if now_epoch >= expires_epoch:
+                    freed_bytes += self._unlink_pair(wav_path, meta_path)
+                    cleared_disk += 1
+                    expirations_added += 1
+                    continue
+                w_stat = wav_path.stat()
+                indexed_rows.append((w_stat.st_mtime_ns, stem, w_stat.st_size, expires_epoch))
+                unindexed_db_rows.append((stem, w_stat.st_size, expires_epoch, w_stat.st_mtime_ns))
+            except Exception:
+                freed_bytes += self._unlink_pair(wav_path, meta_path)
+                cleared_disk += 1
+                expirations_added += 1
+
+        if stale_or_expired_db_keys:
+            self._db_delete_keys(stale_or_expired_db_keys)
+        if unindexed_db_rows:
+            self._db_upsert_entries(unindexed_db_rows)
+
+        indexed_rows.sort(key=lambda entry: entry[0])
         new_index: OrderedDict[str, tuple[int, float]] = OrderedDict()
         total_bytes = 0
-        for _mtime, stem, size_bytes, expires_epoch in candidates:
+        for _acc_ns, stem, size_bytes, expires_epoch in indexed_rows:
             new_index[stem] = (size_bytes, expires_epoch)
             total_bytes += size_bytes
 
@@ -605,6 +832,8 @@ class SynthesisAudioCache:
 
         for k in evict_keys:
             freed_bytes += self._delete_disk_key(k)
+        if evict_keys:
+            self._db_delete_keys(evict_keys)
 
         return {"cleared_disk_entries": cleared_disk, "freed_bytes": freed_bytes}
 
@@ -664,14 +893,18 @@ class SynthesisAudioCache:
                 tmp_meta.write(json.dumps(payload))
                 tmp_meta_path = Path(tmp_meta.name)
             os.replace(tmp_meta_path, meta_path)
+            accessed_ns = time.time_ns()
             with self._lock:
                 self._disk_index_initialized = True
                 self._remove_disk_index_locked(key)
                 self._disk_index[key] = (len(wav_bytes), expires_epoch)
                 self._disk_total_bytes += len(wav_bytes)
                 evict_keys = self._evict_excess_disk_locked()
+            self._db_upsert_entries([(key, len(wav_bytes), expires_epoch, accessed_ns)])
             for evict_key in evict_keys:
                 self._delete_disk_key(evict_key)
+            if evict_keys:
+                self._db_delete_keys(evict_keys)
         except OSError:
             pass
 
@@ -701,6 +934,7 @@ class SynthesisAudioCache:
                     self.corruptions_detected += 1
                     self._delete_disk_key(key)
                     self.misses += 1
+                    self._db_delete_keys([key])
                     return None
                 self._entries.move_to_end(key)
                 if key in self._disk_index:
@@ -721,6 +955,7 @@ class SynthesisAudioCache:
                     self._remove_disk_index_locked(key)
                     self.corruptions_detected += 1
                     self.misses += 1
+                self._db_delete_keys([key])
                 return None
 
             if has_wav and has_meta:
@@ -739,6 +974,7 @@ class SynthesisAudioCache:
                             self._remove_disk_index_locked(key)
                             self.expirations += 1
                             self.misses += 1
+                        self._db_delete_keys([key])
                         return None
 
                     stored_settings = meta_payload.get("settings")
@@ -766,10 +1002,13 @@ class SynthesisAudioCache:
                             self._remove_disk_index_locked(key)
                             self.corruptions_detected += 1
                             self.misses += 1
+                        self._db_delete_keys([key])
                         return None
 
                     rebuilt = result_loader(raw_res)
                     wav_sha = str(expected_sha) if expected_sha else hashlib.sha256(wav_bytes).hexdigest()
+                    accessed_ns = time.time_ns()
+                    need_upsert = False
                     with self._lock:
                         self._remember_in_memory_locked(
                             key,
@@ -785,13 +1024,19 @@ class SynthesisAudioCache:
                             self._disk_index_initialized = True
                             self._disk_index[key] = (len(wav_bytes), expires_epoch)
                             self._disk_total_bytes += len(wav_bytes)
+                            need_upsert = True
                         self.hits += 1
+                    if need_upsert:
+                        self._db_upsert_entries([(key, len(wav_bytes), expires_epoch, accessed_ns)])
+                    else:
+                        self._db_touch_entry(key, accessed_ns)
                     return wav_bytes, rebuilt
                 except Exception:
                     self._unlink_pair(wav_path, meta_path)
                     with self._lock:
                         self._remove_disk_index_locked(key)
                         self.corruptions_detected += 1
+                    self._db_delete_keys([key])
 
         with self._lock:
             self.misses += 1
@@ -860,6 +1105,8 @@ class SynthesisAudioCache:
         freed_bytes = 0
         for k in expired_keys:
             freed_bytes += self._delete_disk_key(k)
+        if expired_keys:
+            self._db_delete_keys(expired_keys)
 
         return {
             "cleared_memory_entries": cleared_memory,
@@ -914,6 +1161,7 @@ class SynthesisAudioCache:
         cleared_disk = 0
         freed_disk = 0
         if include_disk and self._disk_cache_dir is not None and self._disk_cache_dir.is_dir():
+            self._db_clear()
             for file_path in self._disk_cache_dir.iterdir():
                 if file_path.is_file() and (
                     file_path.suffix == ".wav" or file_path.name.endswith(".meta.json")

@@ -65,6 +65,9 @@ class TestSpeechPreprocessorModules(unittest.TestCase):
         self.assertIn("Saint Jude Hospital", res.spoken_text)
         self.assertIn("for example, pages 10 to 15", res.spoken_text)
 
+        paren_res = p.process("Read chapter three (or skip to the summary) carefully.")
+        self.assertEqual(paren_res.spoken_text, "Read chapter three, or skip to the summary, carefully.")
+
     def test_urls_and_emails_summary_vs_full(self) -> None:
         raw = "Docs at https://api.example.com/v2/users?page=3 or alice_b@example.com."
         summary = SpeechPreprocessor(PreprocessorConfig(url_mode="summary")).process(raw)

@@ -285,6 +285,43 @@ class TestPiperFastAPI(unittest.TestCase):
             self.assertGreaterEqual(len(p2_ids), 1)
             self.assertTrue(set(p0_ids).isdisjoint(set(p2_ids)))
 
+    def test_tts_stream_emits_ndjson_wav_chunks_and_populates_cache(self) -> None:
+        import base64
+        import json
+
+        multi_text = "Streaming sentence one begins fast. Streaming sentence two follows smoothly."
+        with TestClient(self.app) as client:
+            resp = client.post("/api/tts/stream", json={"text": multi_text})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.headers.get("x-cache"), "MISS")
+            lines = [json.loads(line) for line in resp.text.strip().splitlines() if line.strip()]
+            self.assertGreaterEqual(len(lines), 2)
+            for expected_idx, item in enumerate(lines):
+                self.assertEqual(item["chunk_index"], expected_idx)
+                self.assertFalse(item["cache_hit"])
+                chunk_wav = base64.b64decode(item["audio_base64"])
+                self.assertEqual(chunk_wav[:4], b"RIFF")
+                self.assertEqual(chunk_wav[8:12], b"WAVE")
+                self.assertGreater(item["audio_duration_sec"], 0.1)
+
+            # Full utterance was cached during streaming; replay should hit immediately
+            replay_stream = client.post("/api/tts/stream", json={"text": multi_text})
+            self.assertEqual(replay_stream.status_code, 200)
+            self.assertEqual(replay_stream.headers.get("x-cache"), "HIT")
+            replay_lines = [
+                json.loads(line) for line in replay_stream.text.strip().splitlines() if line.strip()
+            ]
+            self.assertEqual(len(replay_lines), 1)
+            self.assertTrue(replay_lines[0]["cache_hit"])
+            replay_wav = base64.b64decode(replay_lines[0]["audio_base64"])
+            self.assertEqual(replay_wav[:4], b"RIFF")
+
+            # Also hits regular /api/tts endpoint
+            full_hit = client.post("/api/tts", json={"text": multi_text})
+            self.assertEqual(full_hit.status_code, 200)
+            self.assertEqual(full_hit.headers.get("x-cache"), "HIT")
+            self.assertEqual(full_hit.content, replay_wav)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

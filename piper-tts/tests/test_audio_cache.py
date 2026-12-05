@@ -343,6 +343,54 @@ class TestIntelligentAudioCache(unittest.TestCase):
         _, res1 = engine.synthesize_to_bytes("Sentence one stays hot.", speed=1.0)
         self.assertTrue(res1.cache_hit)
 
+    def test_sqlite_persistent_index_rebuilds_across_restart_and_self_heals(self) -> None:
+        disk_dir = self.temp_dir / "sqlite_index_cache"
+        cache_a = SynthesisAudioCache(
+            max_items=2,
+            max_total_bytes=4 * 1024 * 1024,
+            max_disk_items=10,
+            max_disk_bytes=4 * 1024 * 1024,
+            disk_cache_dir=disk_dir,
+        )
+        eng_a = OfflinePiperEngine(
+            voice_name=DEFAULT_VOICE_NAME,
+            models_dir=DEFAULT_MODELS_DIR,
+            cache=self.voice_cache,
+            audio_cache=cache_a,
+        )
+        eng_a.synthesize_to_bytes("First persistent SQLite sentence.", speed=1.0)
+        eng_a.synthesize_to_bytes("Second persistent SQLite sentence.", speed=1.0)
+
+        db_file = disk_dir / ".cache_index.sqlite3"
+        self.assertTrue(db_file.is_file())
+
+        # Reopen fresh instance: must populate _disk_index from SQLite without reading .meta.json files
+        with mock.patch.object(
+            json,
+            "loads",
+            side_effect=AssertionError("Cold restart with warm SQLite index must not parse .meta.json"),
+        ):
+            cache_b = SynthesisAudioCache(
+                max_items=2,
+                max_total_bytes=4 * 1024 * 1024,
+                max_disk_items=10,
+                max_disk_bytes=4 * 1024 * 1024,
+                disk_cache_dir=disk_dir,
+            )
+            stats_b = cache_b.stats()
+            self.assertEqual(stats_b["disk_entries"], 2)
+
+        # Corrupt SQLite DB file intentionally: next startup must self-heal by scanning JSON files
+        db_file.write_bytes(b"NOT_A_VALID_SQLITE_DB_HEADER")
+        cache_c = SynthesisAudioCache(
+            max_items=2,
+            max_total_bytes=4 * 1024 * 1024,
+            max_disk_items=10,
+            max_disk_bytes=4 * 1024 * 1024,
+            disk_cache_dir=disk_dir,
+        )
+        self.assertEqual(cache_c.stats()["disk_entries"], 2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

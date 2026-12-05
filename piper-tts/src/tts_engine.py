@@ -264,30 +264,77 @@ class OfflinePiperEngine:
         base_noise_scale = float(getattr(self.voice.config, "noise_scale", 0.667) or 0.667)
         base_noise_w = float(getattr(self.voice.config, "noise_w_scale", 0.8) or 0.8)
 
-        # Gentle expressiveness calibration within safe VITS bounds + 0.5 dB headroom
-        # to reduce monotone delivery and prevent hard int16 peak clipping.
+        # Calibrate VITS latent noise below grainy thresholds so speech sounds warmer and
+        # less breathy/metallic, and disable naive per-chunk peak stretching so our own
+        # RMS + soft-knee mastering pipeline balances loudness uniformly across sentences.
         return SynthesisConfig(
             speaker_id=speaker_id,
             length_scale=base_length_scale / speed,
-            noise_scale=min(0.74, max(0.55, base_noise_scale + 0.04)),
-            noise_w_scale=min(0.88, max(0.70, base_noise_w + 0.05)),
-            normalize_audio=True,
-            volume=0.94,
+            noise_scale=min(0.65, max(0.50, base_noise_scale - 0.045)),
+            noise_w_scale=min(0.82, max(0.64, base_noise_w - 0.04)),
+            normalize_audio=False,
+            volume=1.0,
         )
 
     @staticmethod
     def _chunk_synthesis_config(base_config: SynthesisConfig, spoken_text: str) -> SynthesisConfig:
-        """Subtly tune VITS prosody scales for questions/exclamations using native model parameters."""
+        """Subtly tune VITS prosody scales for questions/exclamations within clean vocal bounds."""
         tail = spoken_text.rstrip(" \"')]}»")
         if tail.endswith("?") or tail.endswith("!"):
-            cur_noise = float(base_config.noise_scale or 0.707)
-            cur_w = float(base_config.noise_w_scale or 0.85)
+            cur_noise = float(base_config.noise_scale or 0.622)
+            cur_w = float(base_config.noise_w_scale or 0.76)
             return replace(
                 base_config,
-                noise_scale=min(0.78, cur_noise + 0.04),
-                noise_w_scale=min(0.90, cur_w + 0.02),
+                noise_scale=min(0.69, cur_noise + 0.038),
+                noise_w_scale=min(0.84, cur_w + 0.03),
             )
         return base_config
+
+    @staticmethod
+    def _master_voice_audio(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+        """Apply broadcast vocal mastering: DC removal, gentle de-fizz, RMS leveling, soft limiter, micro-fades."""
+        if samples.size == 0:
+            return np.zeros(0, dtype=np.int16)
+
+        x = samples.astype(np.float32, copy=True)
+        # 1. Remove any DC offset
+        x -= float(np.mean(x))
+        raw_peak = float(np.max(np.abs(x)))
+        if raw_peak < 1e-6:
+            return np.zeros(x.size, dtype=np.int16)
+
+        # 2. Gentle linear-phase 3-tap Nyquist de-fizz [0.04, 0.92, 0.04] to tame medium-VITS buzz
+        if x.size >= 4:
+            smoothed = x.copy()
+            smoothed[1:-1] = 0.04 * x[:-2] + 0.92 * x[1:-1] + 0.04 * x[2:]
+            x = smoothed
+
+        # 3. Active-speech RMS normalization so short exclamations and long paragraphs match loudness
+        active = x[np.abs(x) > 0.015]
+        active_rms = float(np.sqrt(np.mean(active * active))) if active.size >= 64 else float(np.sqrt(np.mean(x * x)))
+        if active_rms > 1e-5:
+            target_rms = 0.165
+            gain = min(3.8, target_rms / active_rms)
+            x *= gain
+
+        # 4. Smooth soft-knee peak limiter (knee=0.78 -> cap=0.92) to avoid clipping & plosive harshness
+        knee = 0.78
+        cap = 0.92
+        abs_x = np.abs(x)
+        over = abs_x > knee
+        if np.any(over):
+            span = cap - knee
+            compressed = knee + span * np.tanh((abs_x[over] - knee) / span)
+            x[over] = np.sign(x[over]) * compressed
+
+        # 5. 5 ms raised-cosine boundary micro-fades to eliminate concatenation clicks
+        fade_len = min(x.size // 4, max(1, int(round(sample_rate * 0.005))))
+        if fade_len > 1:
+            ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_len, dtype=np.float32)))
+            x[:fade_len] *= ramp
+            x[-fade_len:] *= ramp[::-1]
+
+        return np.clip(np.rint(x * 32767.0), -32767.0, 32767.0).astype(np.int16)
 
     @staticmethod
     def _compute_chunk_pause_ms(
@@ -330,6 +377,139 @@ class OfflinePiperEngine:
         )
         return validated_speed, chunks, syn_config
 
+    @staticmethod
+    def _wrap_pcm_as_wav(pcm_bytes: bytes, sample_rate: int) -> bytes:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(pcm_bytes)
+        return buf.getvalue()
+
+    def _iter_synthesized_pcm_chunks(
+        self,
+        chunks: list[SpeechChunk],
+        syn_config: SynthesisConfig,
+        sentence_pause_ms: int,
+        paragraph_pause_ms: int,
+        batch_size: int,
+        speed: float = 1.0,
+        preprocessing: Optional[PreprocessorConfig] = None,
+        on_progress: Optional[Callable[[int, int], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        total_chunks = len(chunks)
+        processed = 0
+        cumulative_frames = 0
+
+        with self._limiter.slot(), self._cache.acquire_lease(
+            model_path=self.model_path,
+            config_path=self.config_path,
+            intra_op_threads=self._intra_op_threads,
+        ) as active_entry:
+            active_voice = active_entry.voice
+            try:
+                can_align = len(active_entry.session.get_outputs()) > 1
+            except Exception:
+                can_align = False
+
+            for chunk_batch in batched_chunks(chunks, batch_size=batch_size):
+                for chunk in chunk_batch:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TTSCancelledError("Speech synthesis job was cancelled.")
+
+                    processed += 1
+                    spoken_text = normalize_for_natural_speech(
+                        chunk.text, config=preprocessing
+                    )
+                    if not spoken_text or not any(ch.isalnum() for ch in spoken_text):
+                        if on_progress is not None:
+                            on_progress(processed, total_chunks)
+                        continue
+                    chunk_config = self._chunk_synthesis_config(syn_config, spoken_text)
+                    chunk_float_parts: list[np.ndarray] = []
+                    chunk_start_sample = cumulative_frames
+                    collected_audio_chunks = []
+
+                    for audio_chunk in active_voice.synthesize(
+                        spoken_text,
+                        syn_config=chunk_config,
+                        include_alignments=can_align,
+                    ):
+                        float_arr = audio_chunk.audio_float_array
+                        if float_arr.size == 0:
+                            continue
+                        chunk_float_parts.append(float_arr)
+                        if can_align:
+                            collected_audio_chunks.append(audio_chunk)
+
+                    if chunk_float_parts:
+                        merged_float = (
+                            chunk_float_parts[0]
+                            if len(chunk_float_parts) == 1
+                            else np.concatenate(chunk_float_parts)
+                        )
+                        mastered_int16 = self._master_voice_audio(merged_float, self.sample_rate)
+                        chunk_frames = int(mastered_int16.size)
+                        chunk_peak = int(np.max(np.abs(mastered_int16))) if chunk_frames > 0 else 0
+                        chunk_pcm_bytes = mastered_int16.tobytes()
+                    else:
+                        chunk_frames = 0
+                        chunk_peak = 0
+                        chunk_pcm_bytes = b""
+
+                    wrote_chunk_audio = chunk_frames > 0
+                    mapped_to_chunk: list[WordTiming] = []
+                    chunk_aligned = False
+                    if can_align and wrote_chunk_audio:
+                        if collected_audio_chunks and all(
+                            ac.phoneme_alignments is not None for ac in collected_audio_chunks
+                        ):
+                            chunk_timings, _ = align_spoken_chunks_to_words(
+                                voice=active_voice,
+                                spoken_text=spoken_text,
+                                audio_chunks=collected_audio_chunks,
+                                start_sample_offset=chunk_start_sample,
+                                sample_rate=self.sample_rate,
+                            )
+                            mapped_to_chunk = map_spoken_timings_to_source_text(
+                                chunk_timings,
+                                spoken_text=spoken_text,
+                                source_text=chunk.text,
+                                source_offset=0,
+                            )
+                            chunk_aligned = True
+
+                    pause_silence = b""
+                    if wrote_chunk_audio and processed < total_chunks:
+                        pause_ms = self._compute_chunk_pause_ms(
+                            chunk=chunk,
+                            spoken_text=spoken_text,
+                            sentence_pause_ms=sentence_pause_ms,
+                            paragraph_pause_ms=paragraph_pause_ms,
+                            speed=speed,
+                        )
+                        pause_silence = _silence_bytes(self.sample_rate, pause_ms)
+
+                    cumulative_frames += chunk_frames + (len(pause_silence) // 2)
+                    if on_progress is not None:
+                        on_progress(processed, total_chunks)
+
+                    yield (
+                        processed,
+                        total_chunks,
+                        chunk,
+                        chunk_pcm_bytes,
+                        pause_silence,
+                        chunk_frames,
+                        chunk_peak,
+                        chunk_start_sample,
+                        mapped_to_chunk,
+                        can_align,
+                        chunk_aligned,
+                    )
+
     def _stream_to_wave(
         self,
         wav_target: object,
@@ -358,105 +538,57 @@ class OfflinePiperEngine:
             wav_file.setsampwidth(2)
             wav_file.setframerate(self.sample_rate)
 
-            total_chunks = len(chunks)
-            processed = 0
+            for (
+                _processed,
+                _total_chunks,
+                chunk,
+                chunk_pcm,
+                pause_silence,
+                chunk_frames,
+                chunk_peak,
+                _chunk_start_sample,
+                mapped_to_chunk,
+                can_align,
+                chunk_aligned,
+            ) in self._iter_synthesized_pcm_chunks(
+                chunks=chunks,
+                syn_config=syn_config,
+                sentence_pause_ms=sentence_pause_ms,
+                paragraph_pause_ms=paragraph_pause_ms,
+                batch_size=batch_size,
+                speed=speed,
+                preprocessing=preprocessing,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            ):
+                if chunk_peak > peak:
+                    peak = chunk_peak
+                if chunk_pcm:
+                    wav_file.writeframes(chunk_pcm)
+                    total_frames += chunk_frames
+                if pause_silence:
+                    wav_file.writeframes(pause_silence)
+                    total_frames += len(pause_silence) // 2
 
-            with self._limiter.slot(), self._cache.acquire_lease(
-                model_path=self.model_path,
-                config_path=self.config_path,
-                intra_op_threads=self._intra_op_threads,
-            ) as active_entry:
-                active_voice = active_entry.voice
-                try:
-                    can_align = len(active_entry.session.get_outputs()) > 1
-                except Exception:
-                    can_align = False
-
-                for chunk_batch in batched_chunks(chunks, batch_size=batch_size):
-                    for chunk in chunk_batch:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise TTSCancelledError("Speech synthesis job was cancelled.")
-
-                        processed += 1
-                        spoken_text = normalize_for_natural_speech(
-                            chunk.text, config=preprocessing
-                        )
-                        if not spoken_text or not any(ch.isalnum() for ch in spoken_text):
-                            if on_progress is not None:
-                                on_progress(processed, total_chunks)
-                            continue
-                        chunk_config = self._chunk_synthesis_config(syn_config, spoken_text)
-                        wrote_chunk_audio = False
-                        chunk_start_sample = total_frames
-                        collected_audio_chunks = []
-
-                        for audio_chunk in active_voice.synthesize(
-                            spoken_text,
-                            syn_config=chunk_config,
-                            include_alignments=can_align,
-                        ):
-                            int16_arr = audio_chunk.audio_int16_array
-                            if int16_arr.size == 0:
-                                continue
-                            chunk_peak = int(np.max(np.abs(int16_arr)))
-                            if chunk_peak > peak:
-                                peak = chunk_peak
-                            wav_file.writeframes(int16_arr.tobytes())
-                            total_frames += int(int16_arr.size)
-                            wrote_chunk_audio = True
-                            if can_align:
-                                collected_audio_chunks.append(audio_chunk)
-
-                        if can_align and wrote_chunk_audio and not alignment_broken:
-                            if collected_audio_chunks and all(
-                                ac.phoneme_alignments is not None for ac in collected_audio_chunks
-                            ):
-                                chunk_timings, _ = align_spoken_chunks_to_words(
-                                    voice=active_voice,
-                                    spoken_text=spoken_text,
-                                    audio_chunks=collected_audio_chunks,
-                                    start_sample_offset=chunk_start_sample,
-                                    sample_rate=self.sample_rate,
+                if can_align and chunk_frames > 0 and not alignment_broken:
+                    if chunk_aligned:
+                        offset_in_concat = concat_len + (1 if concat_chunk_texts else 0)
+                        for wt in mapped_to_chunk:
+                            concat_timings.append(
+                                WordTiming(
+                                    word=wt.word,
+                                    char_start=offset_in_concat + wt.char_start,
+                                    char_end=offset_in_concat + wt.char_end,
+                                    start_ms=wt.start_ms,
+                                    end_ms=wt.end_ms,
                                 )
-                                mapped_to_chunk = map_spoken_timings_to_source_text(
-                                    chunk_timings,
-                                    spoken_text=spoken_text,
-                                    source_text=chunk.text,
-                                    source_offset=0,
-                                )
-                                offset_in_concat = concat_len + (1 if concat_chunk_texts else 0)
-                                for wt in mapped_to_chunk:
-                                    concat_timings.append(
-                                        WordTiming(
-                                            word=wt.word,
-                                            char_start=offset_in_concat + wt.char_start,
-                                            char_end=offset_in_concat + wt.char_end,
-                                            start_ms=wt.start_ms,
-                                            end_ms=wt.end_ms,
-                                        )
-                                    )
-                                concat_chunk_texts.append(chunk.text)
-                                concat_len = offset_in_concat + len(chunk.text)
-                                alignments_verified = bool(concat_timings)
-                            else:
-                                alignment_broken = True
-                                alignments_verified = False
-
-                        if wrote_chunk_audio and processed < total_chunks:
-                            pause_ms = self._compute_chunk_pause_ms(
-                                chunk=chunk,
-                                spoken_text=spoken_text,
-                                sentence_pause_ms=sentence_pause_ms,
-                                paragraph_pause_ms=paragraph_pause_ms,
-                                speed=speed,
                             )
-                            silence = _silence_bytes(self.sample_rate, pause_ms)
-                            if silence:
-                                wav_file.writeframes(silence)
-                                total_frames += len(silence) // 2
-
-                        if on_progress is not None:
-                            on_progress(processed, total_chunks)
+                        concat_chunk_texts.append(chunk.text)
+                        concat_len = offset_in_concat + len(chunk.text)
+                        alignments_verified = bool(concat_timings)
+                    else:
+                        alignment_broken = True
+                        alignments_verified = False
 
         elapsed = time.perf_counter() - t0
 
@@ -486,6 +618,193 @@ class OfflinePiperEngine:
             alignment_mode = "piper-phoneme-duration"
 
         return total_frames, peak, elapsed, final_word_timestamps, alignment_mode
+
+    def iter_synthesized_chunks(
+        self,
+        text: str,
+        speed: float = 1.0,
+        speaker_id: Optional[int] = None,
+        max_chunk_chars: int = 360,
+        sentence_pause_ms: int = 120,
+        paragraph_pause_ms: int = 380,
+        batch_size: int = 16,
+        use_cache: bool = True,
+        preprocessing: Optional[PreprocessorConfig] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
+        """Yield standalone WAV chunks progressively per sentence to minimize Time-To-First-Audio."""
+        validated_speed, chunks, syn_config, active_prep, expected_settings, cache_key = (
+            self._prepare_synthesis_cache_plan(
+                text=text,
+                speed=speed,
+                speaker_id=speaker_id,
+                max_chunk_chars=max_chunk_chars,
+                sentence_pause_ms=sentence_pause_ms,
+                paragraph_pause_ms=paragraph_pause_ms,
+                use_cache=use_cache,
+                preprocessing=preprocessing,
+            )
+        )
+
+        if use_cache and cache_key:
+            hit = self._lookup_from_cache(
+                cache_key=cache_key,
+                expected_settings=expected_settings,
+                validated_speed=validated_speed,
+                chunks_len=len(chunks),
+            )
+            if hit is not None:
+                cached_bytes, cached_res = hit
+                yield {
+                    "chunk_index": 0,
+                    "total_chunks": 1,
+                    "text": text,
+                    "wav_bytes": cached_bytes,
+                    "sample_rate": cached_res.sample_rate,
+                    "audio_duration_sec": cached_res.audio_duration_sec,
+                    "word_timestamps": list(cached_res.word_timestamps),
+                    "alignment_mode": cached_res.alignment_mode,
+                    "model_version": cached_res.model_version or self.model_version,
+                    "cache_hit": True,
+                }
+                return
+
+        t0 = time.perf_counter()
+        full_buf = io.BytesIO()
+        peak = 0
+        total_frames = 0
+        concat_timings: list[WordTiming] = []
+        concat_chunk_texts: list[str] = []
+        concat_len = 0
+        alignments_verified = False
+        alignment_broken = False
+        sr = self.sample_rate
+        emitted_index = 0
+
+        with wave.open(full_buf, "wb") as full_wav:
+            full_wav.setnchannels(1)
+            full_wav.setsampwidth(2)
+            full_wav.setframerate(sr)
+
+            for (
+                _processed,
+                total_chunks,
+                chunk,
+                chunk_pcm,
+                pause_silence,
+                chunk_frames,
+                chunk_peak,
+                chunk_start_sample,
+                mapped_to_chunk,
+                can_align,
+                chunk_aligned,
+            ) in self._iter_synthesized_pcm_chunks(
+                chunks=chunks,
+                syn_config=syn_config,
+                sentence_pause_ms=sentence_pause_ms,
+                paragraph_pause_ms=paragraph_pause_ms,
+                batch_size=batch_size,
+                speed=validated_speed,
+                preprocessing=active_prep,
+                cancel_event=cancel_event,
+            ):
+                if chunk_frames <= 0 or chunk_peak == 0:
+                    continue
+                if chunk_peak > peak:
+                    peak = chunk_peak
+                combined_pcm = chunk_pcm + pause_silence
+                full_wav.writeframes(combined_pcm)
+                chunk_total_frames = chunk_frames + (len(pause_silence) // 2)
+                total_frames += chunk_total_frames
+
+                chunk_start_ms = int(round((chunk_start_sample * 1000.0) / float(sr)))
+                local_timestamps: list[dict[str, Any]] = []
+                if can_align and chunk_aligned:
+                    for wt in mapped_to_chunk:
+                        local_timestamps.append(
+                            {
+                                "word": wt.word,
+                                "char_start": wt.char_start,
+                                "char_end": wt.char_end,
+                                "start_ms": max(0, wt.start_ms - chunk_start_ms),
+                                "end_ms": max(0, wt.end_ms - chunk_start_ms),
+                            }
+                        )
+                    if not alignment_broken:
+                        offset_in_concat = concat_len + (1 if concat_chunk_texts else 0)
+                        for wt in mapped_to_chunk:
+                            concat_timings.append(
+                                WordTiming(
+                                    word=wt.word,
+                                    char_start=offset_in_concat + wt.char_start,
+                                    char_end=offset_in_concat + wt.char_end,
+                                    start_ms=wt.start_ms,
+                                    end_ms=wt.end_ms,
+                                )
+                            )
+                        concat_chunk_texts.append(chunk.text)
+                        concat_len = offset_in_concat + len(chunk.text)
+                        alignments_verified = bool(concat_timings)
+                elif can_align:
+                    alignment_broken = True
+                    alignments_verified = False
+
+                chunk_wav = self._wrap_pcm_as_wav(combined_pcm, sr)
+                yield {
+                    "chunk_index": emitted_index,
+                    "total_chunks": total_chunks,
+                    "text": chunk.text,
+                    "wav_bytes": chunk_wav,
+                    "sample_rate": sr,
+                    "audio_duration_sec": chunk_total_frames / float(sr),
+                    "word_timestamps": local_timestamps,
+                    "alignment_mode": "piper-phoneme-duration" if chunk_aligned else "sentence-only",
+                    "model_version": self.model_version,
+                    "cache_hit": False,
+                }
+                emitted_index += 1
+
+        if total_frames <= 0:
+            raise TTSSynthesisError(
+                "Synthesis produced 0 audio frames; verify text contains pronounceable words."
+            )
+        if peak == 0:
+            raise TTSSynthesisError(
+                "Generated WAV audio is completely silent (peak amplitude 0)."
+            )
+
+        if use_cache and cache_key:
+            elapsed = time.perf_counter() - t0
+            final_word_timestamps: list[dict[str, Any]] = []
+            alignment_mode = "sentence-only"
+            if alignments_verified and not alignment_broken and concat_timings:
+                joined_chunks = "\n".join(concat_chunk_texts)
+                final_timings = map_spoken_timings_to_source_text(
+                    concat_timings,
+                    spoken_text=joined_chunks,
+                    source_text=text,
+                    source_offset=0,
+                )
+                final_word_timestamps = [wt.to_dict() for wt in final_timings]
+                alignment_mode = "piper-phoneme-duration"
+
+            result = self._build_result(
+                output_path=Path("in-memory.wav"),
+                chunks=chunks,
+                total_frames=total_frames,
+                peak=peak,
+                elapsed=elapsed,
+                validated_speed=validated_speed,
+                cache_hit=False,
+                word_timestamps=final_word_timestamps,
+                alignment_mode=alignment_mode,
+            )
+            self._audio_cache.put(
+                cache_key,
+                full_buf.getvalue(),
+                result,
+                settings=expected_settings,
+            )
 
     def _build_result(
         self,
