@@ -322,6 +322,30 @@ class TestPiperFastAPI(unittest.TestCase):
             self.assertEqual(full_hit.headers.get("x-cache"), "HIT")
             self.assertEqual(full_hit.content, replay_wav)
 
+    def test_batch_cache_hit_fast_path_and_catalog_high_voices(self) -> None:
+        from unittest.mock import patch
+        from src.tts_engine import OfflinePiperEngine
+
+        sentences = ["Batch cache sentence A.", "Batch cache sentence B."]
+        with TestClient(self.app) as client:
+            first = client.post("/api/tts/batch", json={"sentences": sentences})
+            self.assertEqual(first.status_code, 200)
+
+            with patch.object(
+                OfflinePiperEngine,
+                "synthesize_to_bytes",
+                side_effect=AssertionError("Cached batch must not call synthesize_to_bytes"),
+            ):
+                second = client.post("/api/tts/batch", json={"sentences": sentences})
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(second.json()["total_sentences"], 2)
+
+            catalog = client.get("/api/voices/catalog?include_remote=false")
+            self.assertEqual(catalog.status_code, 200)
+            ids = {item["id"] for item in catalog.json()["voices"]}
+            self.assertIn("en_US-ryan-high", ids)
+            self.assertIn("en_GB-cori-high", ids)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

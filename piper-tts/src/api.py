@@ -1681,43 +1681,94 @@ def create_app(
     )
     async def synthesize_batch(payload: BatchTTSRequest) -> BatchTTSResponse:
         voice_id = _resolve_voice_id(payload.voice)
+        prep_cfg = _to_preprocessor_config(payload.preprocessing)
 
-        def _run_batch() -> tuple[list[BatchAudioItem], float]:
+        def _pack_batch_item(
+            idx: int,
+            sentence: str,
+            wav_bytes: bytes,
+            result: Any,
+            elapsed_ms: float,
+        ) -> tuple[BatchAudioItem, float]:
+            _record_synth_metric(
+                elapsed_ms,
+                result.audio_duration_sec,
+                result.cache_hit,
+                voice_id,
+                len(sentence),
+            )
+            clip = active_store.put(
+                wav_bytes=wav_bytes,
+                voice=voice_id,
+                sample_rate=result.sample_rate,
+                duration_sec=result.audio_duration_sec,
+            )
+            return (
+                BatchAudioItem(
+                    index=idx,
+                    text=sentence,
+                    clip_id=clip.clip_id,
+                    audio_url=f"/api/tts/audio/{clip.clip_id}",
+                    sample_rate=result.sample_rate,
+                    duration_sec=round(result.audio_duration_sec, 4),
+                    size_bytes=len(wav_bytes),
+                ),
+                float(result.audio_duration_sec),
+            )
+
+        def _try_cached_batch() -> Optional[tuple[list[BatchAudioItem], float]]:
             engine = _get_engine(voice_id)
-            items: list[BatchAudioItem] = []
-            total_duration = 0.0
-
-            for idx, sentence in enumerate(payload.sentences):
-                wav_bytes, result = engine.synthesize_to_bytes(
+            cached_pairs: list[tuple[bytes, Any, float]] = []
+            for sentence in payload.sentences:
+                t0 = time.perf_counter()
+                hit = engine.lookup_cached_bytes(
                     text=sentence,
                     speed=payload.speed,
                     speaker_id=payload.speaker_id,
-                    preprocessing=_to_preprocessor_config(payload.preprocessing),
+                    preprocessing=prep_cfg,
                 )
-                clip = active_store.put(
-                    wav_bytes=wav_bytes,
-                    voice=voice_id,
-                    sample_rate=result.sample_rate,
-                    duration_sec=result.audio_duration_sec,
-                )
-                total_duration += result.audio_duration_sec
-                items.append(
-                    BatchAudioItem(
-                        index=idx,
-                        text=sentence,
-                        clip_id=clip.clip_id,
-                        audio_url=f"/api/tts/audio/{clip.clip_id}",
-                        sample_rate=result.sample_rate,
-                        duration_sec=round(result.audio_duration_sec, 4),
-                        size_bytes=len(wav_bytes),
-                    )
-                )
+                if hit is None:
+                    return None
+                cached_pairs.append((hit[0], hit[1], (time.perf_counter() - t0) * 1000.0))
 
+            items: list[BatchAudioItem] = []
+            total_duration = 0.0
+            for idx, (sentence, (wav_bytes, result, elapsed_ms)) in enumerate(
+                zip(payload.sentences, cached_pairs)
+            ):
+                item, dur = _pack_batch_item(idx, sentence, wav_bytes, result, elapsed_ms)
+                total_duration += dur
+                items.append(item)
             return items, total_duration
 
-        items, total_duration = await asyncio.wrap_future(
-            service.submit(_run_batch, priority=PRIORITY_NORMAL)
-        )
+        cached_outcome = await run_in_threadpool(_try_cached_batch)
+        if cached_outcome is not None:
+            items, total_duration = cached_outcome
+        else:
+            def _run_batch() -> tuple[list[BatchAudioItem], float]:
+                engine = _get_engine(voice_id)
+                items: list[BatchAudioItem] = []
+                total_duration = 0.0
+
+                for idx, sentence in enumerate(payload.sentences):
+                    t0 = time.perf_counter()
+                    wav_bytes, result = engine.synthesize_to_bytes(
+                        text=sentence,
+                        speed=payload.speed,
+                        speaker_id=payload.speaker_id,
+                        preprocessing=prep_cfg,
+                    )
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    item, dur = _pack_batch_item(idx, sentence, wav_bytes, result, elapsed_ms)
+                    total_duration += dur
+                    items.append(item)
+
+                return items, total_duration
+
+            items, total_duration = await asyncio.wrap_future(
+                service.submit(_run_batch, priority=PRIORITY_NORMAL)
+            )
+
         return BatchTTSResponse(
             voice=voice_id,
             speed=payload.speed,
