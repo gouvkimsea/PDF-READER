@@ -42,6 +42,18 @@ import {
   getRemainingWallClockMs,
   VolumeFadeController,
 } from './volumeFade';
+import { decodeBase64WavToBlob, mergePcm16WavBlobs } from './wavMerge';
+
+export interface PiperStreamChunkEvent {
+  chunkIndex: number;
+  totalChunks: number;
+  text: string;
+  blob: Blob;
+  sampleRate: number;
+  durationSec: number;
+  wordTimestamps: PiperWordTimestamp[];
+  cacheHit: boolean;
+}
 
 /**
  * Verified phoneme-duration word timestamp returned by Piper.
@@ -1306,6 +1318,463 @@ export class PiperVoiceEngine implements TTSProvider {
     };
   }
 
+  private async tryReadMemoryCache(
+    cacheKey: string,
+    voiceId: string,
+    modelVersion: string,
+    settingsSignature: string,
+    cleanText: string
+  ): Promise<{ blob: Blob; timestamps?: PiperWordTimestamp[] } | null> {
+    const memHit = this.memoryCache.get(cacheKey);
+    if (!memHit) return null;
+    const now = Date.now();
+    const expired = now >= memHit.expiresAt;
+    const settingsMatch =
+      memHit.voiceId === voiceId &&
+      memHit.modelVersion === modelVersion &&
+      memHit.settingsSignature === settingsSignature &&
+      memHit.rawText === cleanText;
+    if (!expired && settingsMatch && (await isValidWavBlob(memHit.blob, memHit.sizeBytes))) {
+      this.memoryCache.delete(cacheKey);
+      this.memoryCache.set(cacheKey, memHit);
+      this.cacheHits++;
+      return { blob: memHit.blob, timestamps: memHit.timestamps };
+    }
+    if (!expired && settingsMatch) {
+      this.cacheCorruptionsDetected++;
+      if (this.useIndexedDbCache) {
+        void deleteCachedAudioEntry(cacheKey);
+      }
+    }
+    this.deleteMemoryEntry(cacheKey);
+    return null;
+  }
+
+  private async tryReadIdbCache(
+    cacheKey: string,
+    voiceId: string,
+    modelVersion: string,
+    settingsSignature: string,
+    cleanText: string
+  ): Promise<{ blob: Blob; timestamps?: PiperWordTimestamp[] } | null> {
+    if (!this.useIndexedDbCache) return null;
+    try {
+      const cached = await getCachedAudio(cacheKey, {
+        provider: this.id,
+        voiceId: voiceId || 'default',
+        modelVersion,
+        settingsSignature,
+      });
+      if (cached?.blob) {
+        const now = Date.now();
+        const cachedTimestamps =
+          cached.wordTimestamps && cached.wordTimestamps.length > 0
+            ? cached.wordTimestamps
+            : undefined;
+        this.rememberInMemory(cacheKey, {
+          blob: cached.blob,
+          timestamps: cachedTimestamps,
+          voiceId: voiceId || 'default',
+          modelVersion,
+          settingsSignature,
+          rawText: cleanText,
+          sizeBytes: cached.sizeBytes ?? cached.blob.size,
+          createdAt: cached.createdAt,
+          expiresAt: cached.expiresAt ?? cached.createdAt + this.cacheTtlMs,
+        });
+        if (now < (cached.expiresAt ?? cached.createdAt + this.cacheTtlMs)) {
+          this.cacheHits++;
+          return { blob: cached.blob, timestamps: cachedTimestamps };
+        }
+      }
+    } catch {
+      // IndexedDB unavailable (e.g. unit tests) -> fall through to HTTP fetch
+    }
+    return null;
+  }
+
+  private async persistAudioResult(params: {
+    cacheKey: string;
+    voiceId: string;
+    modelVersion: string;
+    settingsSignature: string;
+    cleanText: string;
+    blob: Blob;
+    timestamps?: PiperWordTimestamp[];
+    audioDurationMs: number;
+    synthElapsedMs: number;
+    alignmentMode: 'piper-phoneme-duration' | 'sentence-only';
+    recordSample?: boolean;
+  }): Promise<void> {
+    const now = Date.now();
+    const rtf =
+      params.audioDurationMs > 0
+        ? Number((params.synthElapsedMs / params.audioDurationMs).toFixed(3))
+        : 0;
+    if (params.recordSample !== false) {
+      this.recordTelemetrySample({
+        id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: now,
+        voiceId: params.voiceId || 'default',
+        textPreview: params.cleanText.slice(0, 72),
+        textLength: params.cleanText.length,
+        synthMs: params.synthElapsedMs,
+        audioDurationMs: Math.round(params.audioDurationMs),
+        rtf,
+        cached: false,
+      });
+    }
+
+    this.rememberInMemory(params.cacheKey, {
+      blob: params.blob,
+      timestamps: params.timestamps,
+      voiceId: params.voiceId || 'default',
+      modelVersion: params.modelVersion,
+      settingsSignature: params.settingsSignature,
+      rawText: params.cleanText,
+      sizeBytes: params.blob.size,
+      createdAt: now,
+      expiresAt: now + this.cacheTtlMs,
+    });
+
+    if (this.useIndexedDbCache) {
+      try {
+        await putCachedAudio({
+          cacheKey: params.cacheKey,
+          provider: this.id,
+          voiceId: params.voiceId || 'default',
+          modelVersion: params.modelVersion,
+          settingsSignature: params.settingsSignature,
+          sourceText: params.cleanText,
+          displayName: buildDefaultAudioFilename(params.cleanText, params.voiceId || 'default', now),
+          folder: DEFAULT_AUDIO_FOLDER,
+          durationSec: Number((params.audioDurationMs / 1000).toFixed(2)),
+          alignmentMode: params.alignmentMode,
+          ...(params.timestamps ? { wordTimestamps: params.timestamps } : {}),
+          mimeType: 'audio/wav',
+          blob: params.blob,
+          sizeBytes: params.blob.size,
+          createdAt: now,
+          expiresAt: now + this.cacheTtlMs,
+          lastAccessedAt: now,
+        });
+      } catch {
+        // Non-fatal cache write failure
+      }
+    }
+  }
+
+  async synthesizeClipStream(params: {
+    text: string;
+    voiceId?: string;
+    speed?: number;
+    preprocessing?: Partial<SpeechPreprocessorConfig>;
+    signal?: AbortSignal;
+    onChunk?: (chunk: PiperStreamChunkEvent) => void | Promise<void>;
+  }): Promise<{
+    blob: Blob;
+    voiceId: string;
+    sampleRate: number;
+    durationSec: number;
+    synthMs: number;
+    rtf: number;
+    cached: boolean;
+    alignmentMode: 'piper-phoneme-duration' | 'sentence-only';
+    wordTimestamps: PiperWordTimestamp[];
+    originalText: string;
+    spokenText: string;
+    appliedRules: string[];
+    cacheKey: string;
+  }> {
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const processed = this.preprocessor.process(params.text, undefined, params.preprocessing);
+    const cleanText = processed.spokenText;
+    if (!cleanText || !/[\p{L}\p{N}]/u.test(cleanText)) {
+      throw new Error('Please enter speakable text before generating speech.');
+    }
+
+    const voiceId = params.voiceId || 'en_US-lessac-medium';
+    const effectivePrep: SpeechPreprocessorConfig = params.preprocessing
+      ? { ...this.preprocessor.getConfig(), ...params.preprocessing }
+      : this.preprocessor.getConfig();
+    const modelVersion = this.resolveVoiceVersion(voiceId);
+    const settingsSignature = this.buildSettingsSignature(voiceId, modelVersion, effectivePrep);
+    const cacheKey = this.buildCacheKey(voiceId, settingsSignature, cleanText);
+
+    const localHit =
+      (this.memoryCache.has(cacheKey)
+        ? await this.tryReadMemoryCache(cacheKey, voiceId, modelVersion, settingsSignature, cleanText)
+        : null) ??
+      (this.useIndexedDbCache
+        ? await this.tryReadIdbCache(cacheKey, voiceId, modelVersion, settingsSignature, cleanText)
+        : null);
+    if (localHit) {
+      const wavInfo = await readWavInfo(localHit.blob);
+      const mapped =
+        this.mapTimestampsToOriginalText(localHit.timestamps, processed, params.text) ?? [];
+      await params.onChunk?.({
+        chunkIndex: 0,
+        totalChunks: 1,
+        text: params.text,
+        blob: localHit.blob,
+        sampleRate: wavInfo.sampleRate,
+        durationSec: wavInfo.durationSec,
+        wordTimestamps: mapped,
+        cacheHit: true,
+      });
+      const synthMs = Math.max(
+        1,
+        Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - started)
+      );
+      return {
+        blob: localHit.blob,
+        voiceId,
+        sampleRate: wavInfo.sampleRate,
+        durationSec: wavInfo.durationSec,
+        synthMs,
+        rtf: wavInfo.durationSec > 0 ? Number((synthMs / (wavInfo.durationSec * 1000)).toFixed(3)) : 0,
+        cached: true,
+        alignmentMode: mapped.length > 0 ? 'piper-phoneme-duration' : 'sentence-only',
+        wordTimestamps: mapped,
+        originalText: params.text,
+        spokenText: cleanText,
+        appliedRules: processed.appliedRules,
+        cacheKey,
+      };
+    }
+
+    this.cacheMisses++;
+    const fetchStartedAt =
+      typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const response = await this.fetchFn(`${this.baseUrl}/api/tts/stream`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/x-ndjson, application/json',
+      },
+      body: JSON.stringify({
+        text: cleanText,
+        voice: voiceId || null,
+        speed: 1.0,
+        priority: 'high',
+        document_id: 'tts-studio',
+        ...(this.speakerId !== null ? { speaker_id: this.speakerId } : {}),
+        sentence_pause_ms: this.sentencePauseMs,
+        paragraph_pause_ms: this.paragraphPauseMs,
+        ...(params.preprocessing ? { preprocessing: toBackendPreprocessing(effectivePrep) } : {}),
+      }),
+      signal: params.signal,
+    });
+
+    if (response.status === 404 || !response.body) {
+      this.cacheMisses = Math.max(0, this.cacheMisses - 1);
+      const fallback = await this.synthesizeClip(params);
+      await params.onChunk?.({
+        chunkIndex: 0,
+        totalChunks: 1,
+        text: params.text,
+        blob: fallback.blob,
+        sampleRate: fallback.sampleRate,
+        durationSec: fallback.durationSec,
+        wordTimestamps: fallback.wordTimestamps,
+        cacheHit: fallback.cached,
+      });
+      return fallback;
+    }
+
+    if (!response.ok) {
+      this.totalFailures++;
+      this.emitTelemetryChange();
+      throw new Error(await parseApiError(response));
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    const chunkBlobs: Blob[] = [];
+    const cleanWordTimestamps: PiperWordTimestamp[] = [];
+    let resolvedVersion = response.headers.get('x-model-version') ?? modelVersion;
+    let totalDurationSec = 0;
+    let sampleRate = 22050;
+    let allChunksCacheHit = true;
+    let chunkCursor = 0;
+
+    const handleLine = async (rawLine: string) => {
+      const trimmed = rawLine.trim();
+      if (!trimmed) return;
+      const item = JSON.parse(trimmed) as {
+        error?: string;
+        chunk_index?: number;
+        total_chunks?: number;
+        text?: string;
+        audio_base64?: string;
+        sample_rate?: number;
+        audio_duration_sec?: number;
+        model_version?: string;
+        cache_hit?: boolean;
+        word_timestamps?: Array<{
+          char_start: number;
+          char_end: number;
+          start_ms: number;
+          end_ms: number;
+        }>;
+      };
+      if (item.error) {
+        throw new Error(item.error);
+      }
+      if (!item.audio_base64) return;
+      const chunkBlob = decodeBase64WavToBlob(item.audio_base64);
+      if (!(await isValidWavBlob(chunkBlob))) {
+        throw new Error('Local Piper stream emitted an invalid WAV audio chunk.');
+      }
+
+      const chunkSr = Math.max(8000, Number(item.sample_rate ?? 22050));
+      const chunkDur = Math.max(0, Number(item.audio_duration_sec ?? 0));
+      const chunkText = String(item.text ?? '');
+      const chunkCacheHit = Boolean(item.cache_hit);
+      if (!chunkCacheHit) allChunksCacheHit = false;
+      if (item.model_version) {
+        resolvedVersion = item.model_version;
+      }
+      sampleRate = chunkSr;
+
+      const foundIdx = chunkText ? cleanText.indexOf(chunkText, chunkCursor) : chunkCursor;
+      const charBase = foundIdx >= 0 ? foundIdx : chunkCursor;
+      if (foundIdx >= 0) {
+        chunkCursor = foundIdx + chunkText.length;
+      }
+
+      const chunkOffsetMs = Math.round(totalDurationSec * 1000);
+      const localMapped: PiperWordTimestamp[] = [];
+      if (Array.isArray(item.word_timestamps)) {
+        for (const w of item.word_timestamps) {
+          if (
+            Number.isFinite(w.char_start) &&
+            Number.isFinite(w.char_end) &&
+            Number.isFinite(w.start_ms) &&
+            Number.isFinite(w.end_ms) &&
+            w.char_end > w.char_start &&
+            w.end_ms >= w.start_ms
+          ) {
+            localMapped.push({
+              charStart: w.char_start,
+              charEnd: w.char_end,
+              startMs: w.start_ms,
+              endMs: w.end_ms,
+            });
+            cleanWordTimestamps.push({
+              charStart: charBase + w.char_start,
+              charEnd: charBase + w.char_end,
+              startMs: chunkOffsetMs + w.start_ms,
+              endMs: chunkOffsetMs + w.end_ms,
+            });
+          }
+        }
+      }
+
+      chunkBlobs.push(chunkBlob);
+      totalDurationSec += chunkDur;
+
+      await params.onChunk?.({
+        chunkIndex: Number(item.chunk_index ?? chunkBlobs.length - 1),
+        totalChunks: Math.max(1, Number(item.total_chunks ?? chunkBlobs.length)),
+        text: chunkText,
+        blob: chunkBlob,
+        sampleRate: chunkSr,
+        durationSec: chunkDur,
+        wordTimestamps: localMapped,
+        cacheHit: chunkCacheHit,
+      });
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let newlineIdx = buffer.indexOf('\n');
+        while (newlineIdx !== -1) {
+          const line = buffer.slice(0, newlineIdx);
+          buffer = buffer.slice(newlineIdx + 1);
+          await handleLine(line);
+          newlineIdx = buffer.indexOf('\n');
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        await handleLine(buffer);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+
+    if (chunkBlobs.length === 0) {
+      throw new Error('Local Piper stream returned zero audio chunks.');
+    }
+
+    const mergedBlob = await mergePcm16WavBlobs(chunkBlobs);
+    if (voiceId && resolvedVersion) {
+      this.voiceVersions.set(voiceId, resolvedVersion);
+    }
+    const effectiveSignature =
+      resolvedVersion === modelVersion
+        ? settingsSignature
+        : this.buildSettingsSignature(voiceId, resolvedVersion, effectivePrep);
+    const effectiveKey =
+      resolvedVersion === modelVersion
+        ? cacheKey
+        : this.buildCacheKey(voiceId, effectiveSignature, cleanText);
+
+    const synthMs = Math.max(
+      1,
+      Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - fetchStartedAt)
+    );
+    const wavInfo = await readWavInfo(mergedBlob);
+    const resolvedDurationSec = totalDurationSec > 0 ? totalDurationSec : wavInfo.durationSec;
+    const mappedTimestamps =
+      this.mapTimestampsToOriginalText(cleanWordTimestamps, processed, params.text) ?? [];
+    const alignmentMode: 'piper-phoneme-duration' | 'sentence-only' =
+      mappedTimestamps.length > 0 ? 'piper-phoneme-duration' : 'sentence-only';
+
+    if (allChunksCacheHit) {
+      this.cacheHits++;
+      this.cacheMisses = Math.max(0, this.cacheMisses - 1);
+    }
+
+    await this.persistAudioResult({
+      cacheKey: effectiveKey,
+      voiceId,
+      modelVersion: resolvedVersion,
+      settingsSignature: effectiveSignature,
+      cleanText,
+      blob: mergedBlob,
+      timestamps: cleanWordTimestamps.length > 0 ? cleanWordTimestamps : undefined,
+      audioDurationMs: resolvedDurationSec * 1000,
+      synthElapsedMs: synthMs,
+      alignmentMode,
+      recordSample: !allChunksCacheHit,
+    });
+
+    return {
+      blob: mergedBlob,
+      voiceId,
+      sampleRate: wavInfo.sampleRate || sampleRate,
+      durationSec: resolvedDurationSec,
+      synthMs,
+      rtf:
+        resolvedDurationSec > 0
+          ? Number((synthMs / (resolvedDurationSec * 1000)).toFixed(3))
+          : 0,
+      cached: allChunksCacheHit,
+      alignmentMode,
+      wordTimestamps: mappedTimestamps,
+      originalText: params.text,
+      spokenText: cleanText,
+      appliedRules: processed.appliedRules,
+      cacheKey: effectiveKey,
+    };
+  }
+
   cancelPrefetches(documentId?: string, keepActiveKey?: string): number {
     const cancelled = this.prefetchQueue.cancelAll(false, keepActiveKey);
     if (cancelled > 0) {
@@ -1332,28 +1801,17 @@ export class PiperVoiceEngine implements TTSProvider {
     const settingsSignature = this.buildSettingsSignature(voiceId, modelVersion, prepConfig);
     const cacheKey = this.buildCacheKey(voiceId, settingsSignature, cleanText);
 
-    const memHit = this.memoryCache.get(cacheKey);
-    if (memHit) {
-      const now = Date.now();
-      const expired = now >= memHit.expiresAt;
-      const settingsMatch =
-        memHit.voiceId === voiceId &&
-        memHit.modelVersion === modelVersion &&
-        memHit.settingsSignature === settingsSignature &&
-        memHit.rawText === cleanText;
-      if (!expired && settingsMatch && (await isValidWavBlob(memHit.blob, memHit.sizeBytes))) {
-        this.memoryCache.delete(cacheKey);
-        this.memoryCache.set(cacheKey, memHit);
-        this.cacheHits++;
-        return { blob: memHit.blob, timestamps: memHit.timestamps };
+    if (this.memoryCache.has(cacheKey)) {
+      const cached = await this.tryReadMemoryCache(
+        cacheKey,
+        voiceId,
+        modelVersion,
+        settingsSignature,
+        cleanText
+      );
+      if (cached) {
+        return cached;
       }
-      if (!expired && settingsMatch) {
-        this.cacheCorruptionsDetected++;
-        if (this.useIndexedDbCache) {
-          void deleteCachedAudioEntry(cacheKey);
-        }
-      }
-      this.deleteMemoryEntry(cacheKey);
     }
 
     const inflight = this.inflightRequests.get(cacheKey);
@@ -1363,37 +1821,15 @@ export class PiperVoiceEngine implements TTSProvider {
 
     const loadPromise = (async () => {
       if (this.useIndexedDbCache) {
-        try {
-          const cached = await getCachedAudio(cacheKey, {
-            provider: this.id,
-            voiceId: voiceId || 'default',
-            modelVersion,
-            settingsSignature,
-          });
-          if (cached?.blob) {
-            const now = Date.now();
-            const cachedTimestamps =
-              cached.wordTimestamps && cached.wordTimestamps.length > 0
-                ? cached.wordTimestamps
-                : undefined;
-            this.rememberInMemory(cacheKey, {
-              blob: cached.blob,
-              timestamps: cachedTimestamps,
-              voiceId: voiceId || 'default',
-              modelVersion,
-              settingsSignature,
-              rawText: cleanText,
-              sizeBytes: cached.sizeBytes ?? cached.blob.size,
-              createdAt: cached.createdAt,
-              expiresAt: cached.expiresAt ?? cached.createdAt + this.cacheTtlMs,
-            });
-            if (now < (cached.expiresAt ?? cached.createdAt + this.cacheTtlMs)) {
-              this.cacheHits++;
-              return { blob: cached.blob, timestamps: cachedTimestamps };
-            }
-          }
-        } catch {
-          // IndexedDB unavailable (e.g. unit tests) -> fall through to HTTP fetch
+        const idbHit = await this.tryReadIdbCache(
+          cacheKey,
+          voiceId,
+          modelVersion,
+          settingsSignature,
+          cleanText
+        );
+        if (idbHit) {
+          return idbHit;
         }
       }
 
@@ -1506,58 +1942,19 @@ export class PiperVoiceEngine implements TTSProvider {
         Number.isFinite(durationSecHeader) && durationSecHeader > 0
           ? durationSecHeader * 1000
           : (await readWavDurationSec(blob)) * 1000;
-      const rtf =
-        audioDurationMs > 0 ? Number((synthElapsedMs / audioDurationMs).toFixed(3)) : 0;
-      this.recordTelemetrySample({
-        id: `${now}-${Math.random().toString(36).slice(2, 7)}`,
-        timestamp: now,
-        voiceId: voiceId || 'default',
-        textPreview: cleanText.slice(0, 72),
-        textLength: cleanText.length,
-        synthMs: synthElapsedMs,
-        audioDurationMs: Math.round(audioDurationMs),
-        rtf,
-        cached: false,
-      });
 
-      const memEntry: MemoryCacheEntry = {
-        blob,
-        timestamps: wordTimestamps,
-        voiceId: voiceId || 'default',
+      await this.persistAudioResult({
+        cacheKey: effectiveKey,
+        voiceId,
         modelVersion: responseVersion,
         settingsSignature: effectiveSignature,
-        rawText: cleanText,
-        sizeBytes: blob.size,
-        createdAt: now,
-        expiresAt: now + this.cacheTtlMs,
-      };
-      this.rememberInMemory(effectiveKey, memEntry);
-
-      if (this.useIndexedDbCache) {
-        try {
-          await putCachedAudio({
-            cacheKey: effectiveKey,
-            provider: this.id,
-            voiceId: voiceId || 'default',
-            modelVersion: responseVersion,
-            settingsSignature: effectiveSignature,
-            sourceText: cleanText,
-            displayName: buildDefaultAudioFilename(cleanText, voiceId || 'default', now),
-            folder: DEFAULT_AUDIO_FOLDER,
-            durationSec: Number((audioDurationMs / 1000).toFixed(2)),
-            alignmentMode: resolvedAlignmentMode,
-            ...(wordTimestamps ? { wordTimestamps } : {}),
-            mimeType: 'audio/wav',
-            blob,
-            sizeBytes: blob.size,
-            createdAt: now,
-            expiresAt: now + this.cacheTtlMs,
-            lastAccessedAt: now,
-          });
-        } catch {
-          // Non-fatal cache write failure
-        }
-      }
+        cleanText,
+        blob,
+        timestamps: wordTimestamps,
+        audioDurationMs,
+        synthElapsedMs,
+        alignmentMode: resolvedAlignmentMode,
+      });
 
       return { blob, timestamps: wordTimestamps };
     })();

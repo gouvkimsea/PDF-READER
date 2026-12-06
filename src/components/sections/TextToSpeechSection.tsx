@@ -24,6 +24,7 @@ import {
   type PiperWordTimestamp,
 } from '../../lib/tts/piperVoiceEngine';
 import { SpeechPreprocessor } from '../../lib/tts/speechPreprocessor';
+import { mergePcm16WavBlobs } from '../../lib/tts/wavMerge';
 import { SUPPORTED_SPEEDS } from '../../lib/voiceUtils';
 import type {
   GenerationHistoryEntry,
@@ -63,127 +64,9 @@ interface TextToSpeechSectionProps {
   onGoToVoices: () => void;
 }
 
-interface DecodedWav {
-  sampleRate: number;
-  monoPcm16: Int16Array;
-}
-
-function parsePcm16MonoWav(buffer: ArrayBuffer): DecodedWav | null {
-  if (buffer.byteLength < 44) return null;
-  const view = new DataView(buffer);
-  const tag = (offset: number) =>
-    String.fromCharCode(
-      view.getUint8(offset),
-      view.getUint8(offset + 1),
-      view.getUint8(offset + 2),
-      view.getUint8(offset + 3)
-    );
-  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return null;
-
-  let sampleRate = 22050;
-  let numChannels = 1;
-  let bitsPerSample = 16;
-  let audioFormat = 1;
-  let dataOffset = -1;
-  let dataBytes = 0;
-
-  let cursor = 12;
-  while (cursor + 8 <= buffer.byteLength) {
-    const chunkId = tag(cursor);
-    const chunkSize = view.getUint32(cursor + 4, true);
-    const payloadStart = cursor + 8;
-    const clampedSize = Math.min(chunkSize, buffer.byteLength - payloadStart);
-    if (chunkId === 'fmt ' && clampedSize >= 16) {
-      audioFormat = view.getUint16(payloadStart, true);
-      numChannels = Math.max(1, view.getUint16(payloadStart + 2, true));
-      sampleRate = Math.max(8000, view.getUint32(payloadStart + 4, true));
-      bitsPerSample = view.getUint16(payloadStart + 14, true);
-    } else if (chunkId === 'data' && clampedSize > 0) {
-      dataOffset = payloadStart;
-      dataBytes = clampedSize;
-      break;
-    }
-    cursor = payloadStart + chunkSize + (chunkSize % 2);
-  }
-
-  if (dataOffset < 0 || audioFormat !== 1 || bitsPerSample !== 16) return null;
-  const frameBytes = numChannels * 2;
-  const frameCount = Math.floor(dataBytes / frameBytes);
-  if (frameCount <= 0) return null;
-
-  const monoPcm16 = new Int16Array(frameCount);
-  for (let i = 0; i < frameCount; i++) {
-    let sum = 0;
-    const base = dataOffset + i * frameBytes;
-    for (let ch = 0; ch < numChannels; ch++) {
-      sum += view.getInt16(base + ch * 2, true);
-    }
-    monoPcm16[i] = Math.round(sum / numChannels);
-  }
-  return { sampleRate, monoPcm16 };
-}
-
-function resamplePcm16Linear(samples: Int16Array, fromRate: number, toRate: number): Int16Array {
-  if (fromRate === toRate || samples.length <= 1) return samples;
-  const outLength = Math.max(1, Math.round((samples.length * toRate) / fromRate));
-  const out = new Int16Array(outLength);
-  const ratio = fromRate / toRate;
-  for (let i = 0; i < outLength; i++) {
-    const srcPos = i * ratio;
-    const idx0 = Math.floor(srcPos);
-    const idx1 = Math.min(samples.length - 1, idx0 + 1);
-    const frac = srcPos - idx0;
-    const interpolated = samples[idx0] * (1 - frac) + samples[idx1] * frac;
-    out[i] = Math.max(-32768, Math.min(32767, Math.round(interpolated)));
-  }
-  return out;
-}
-
-async function mergeWavClips(blobs: readonly Blob[]): Promise<Blob> {
-  if (blobs.length === 1) return blobs[0];
-  const buffers = await Promise.all(blobs.map((b) => b.arrayBuffer()));
-  const decodedClips: DecodedWav[] = [];
-  for (const buf of buffers) {
-    const parsed = parsePcm16MonoWav(buf);
-    if (parsed) decodedClips.push(parsed);
-  }
-  if (decodedClips.length === 0) return blobs[0];
-  if (decodedClips.length === 1) return blobs[0];
-
-  const targetSampleRate = decodedClips[0].sampleRate;
-  const resampled = decodedClips.map((clip) =>
-    resamplePcm16Linear(clip.monoPcm16, clip.sampleRate, targetSampleRate)
-  );
-  const totalSamples = resampled.reduce((sum, arr) => sum + arr.length, 0);
-  const totalPcmBytes = totalSamples * 2;
-  const outBuffer = new ArrayBuffer(44 + totalPcmBytes);
-  const view = new DataView(outBuffer);
-  const writeTag = (offset: number, value: string) => {
-    for (let i = 0; i < value.length; i++) {
-      view.setUint8(offset + i, value.charCodeAt(i));
-    }
-  };
-  writeTag(0, 'RIFF');
-  view.setUint32(4, 36 + totalPcmBytes, true);
-  writeTag(8, 'WAVE');
-  writeTag(12, 'fmt ');
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, targetSampleRate, true);
-  view.setUint32(28, targetSampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeTag(36, 'data');
-  view.setUint32(40, totalPcmBytes, true);
-
-  const pcmOut = new Int16Array(outBuffer, 44, totalSamples);
-  let offset = 0;
-  for (const chunk of resampled) {
-    pcmOut.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return new Blob([outBuffer], { type: 'audio/wav' });
+interface StreamPlaybackChunk {
+  url: string;
+  durationSec: number;
 }
 
 export function TextToSpeechSection({
@@ -233,8 +116,26 @@ export function TextToSpeechSection({
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const activeUrlRef = useRef<string | null>(null);
+  const finalClipUrlRef = useRef<string | null>(null);
+  const streamQueueRef = useRef<StreamPlaybackChunk[]>([]);
+  const activeStreamChunkUrlRef = useRef<string | null>(null);
+  const streamPlayingRef = useRef(false);
+  const streamWaitingNextRef = useRef(false);
   const abortControllerRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const clearStreamPlaybackQueue = () => {
+    for (const item of streamQueueRef.current) {
+      URL.revokeObjectURL(item.url);
+    }
+    streamQueueRef.current = [];
+    if (activeStreamChunkUrlRef.current) {
+      URL.revokeObjectURL(activeStreamChunkUrlRef.current);
+      activeStreamChunkUrlRef.current = null;
+    }
+    streamPlayingRef.current = false;
+    streamWaitingNextRef.current = false;
+  };
 
   const preprocessor = useMemo(() => new SpeechPreprocessor(), []);
   const languagePlan = useMemo(
@@ -272,6 +173,7 @@ export function TextToSpeechSection({
   useEffect(() => {
     return () => {
       abortControllerRef.current?.abort();
+      clearStreamPlaybackQueue();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.src = '';
@@ -280,6 +182,7 @@ export function TextToSpeechSection({
         URL.revokeObjectURL(activeUrlRef.current);
         activeUrlRef.current = null;
       }
+      finalClipUrlRef.current = null;
     };
   }, []);
 
@@ -331,6 +234,7 @@ export function TextToSpeechSection({
     if (audioRef.current) {
       audioRef.current.pause();
     }
+    clearStreamPlaybackQueue();
     setIsPlaying(false);
     setGenerating(true);
     setErrorMessage(null);
@@ -400,11 +304,39 @@ export function TextToSpeechSection({
       let totalSynthMs = 0;
       let allCached = true;
       let lastCacheKey = '';
+      let startedStreamingAudio = false;
 
-      for (const seg of activeSegments) {
+      const startOrEnqueueStreamChunk = async (chunkBlob: Blob, chunkDurationSec: number) => {
+        if (!autoPlay || !audioRef.current || controller.signal.aborted) return;
+        const chunkUrl = URL.createObjectURL(chunkBlob);
+        if (!startedStreamingAudio || streamWaitingNextRef.current) {
+          startedStreamingAudio = true;
+          streamWaitingNextRef.current = false;
+          streamPlayingRef.current = true;
+          if (activeStreamChunkUrlRef.current) {
+            URL.revokeObjectURL(activeStreamChunkUrlRef.current);
+          }
+          activeStreamChunkUrlRef.current = chunkUrl;
+          const audio = audioRef.current;
+          audio.src = chunkUrl;
+          audio.playbackRate = Math.max(0.5, Math.min(2.0, targetSpeed));
+          audio.volume = Math.max(0, Math.min(1, volume));
+          try {
+            await audio.play();
+            setIsPlaying(true);
+          } catch {
+            // User gesture fallback: player remains ready with unified clip when completed
+          }
+          return;
+        }
+        streamQueueRef.current.push({ url: chunkUrl, durationSec: chunkDurationSec });
+      };
+
+      for (let segIdx = 0; segIdx < activeSegments.length; segIdx++) {
+        const seg = activeSegments[segIdx];
         const segVoiceId = seg.voiceResolution.voiceId || targetVoice;
         usedVoices.add(segVoiceId);
-        const clip = await piperEngine.synthesizeClip({
+        const clip = await piperEngine.synthesizeClipStream({
           text: seg.text,
           voiceId: segVoiceId,
           speed: targetSpeed,
@@ -413,6 +345,17 @@ export function TextToSpeechSection({
             abbreviations: spokenContent.abbreviations,
           },
           signal: controller.signal,
+          onChunk: async (chunk) => {
+            if (controller.signal.aborted) return;
+            if (!chunk.cacheHit && chunk.totalChunks > 1) {
+              setStatusNote(
+                `Streaming chunk ${chunk.chunkIndex + 1}/${chunk.totalChunks} (${segVoiceId})...`
+              );
+            }
+            if (!(chunk.cacheHit && activeSegments.length === 1)) {
+              await startOrEnqueueStreamChunk(chunk.blob, chunk.durationSec);
+            }
+          },
         });
         segmentBlobs.push(clip.blob);
         spokenParts.push(clip.spokenText);
@@ -430,7 +373,7 @@ export function TextToSpeechSection({
         cumulativeDurationMs += clip.durationSec * 1000;
       }
 
-      const finalBlob = await mergeWavClips(segmentBlobs);
+      const finalBlob = await mergePcm16WavBlobs(segmentBlobs);
       const totalDurationSec = Number((cumulativeDurationMs / 1000).toFixed(2));
       const finalRtf =
         cumulativeDurationMs > 0
@@ -443,6 +386,7 @@ export function TextToSpeechSection({
       }
       const url = URL.createObjectURL(finalBlob);
       activeUrlRef.current = url;
+      finalClipUrlRef.current = url;
 
       setGeneratedClip({
         url,
@@ -456,7 +400,9 @@ export function TextToSpeechSection({
         wordTimestamps: mergedTimestamps,
         originalText: targetText,
       });
-      setCurrentTimeSec(0);
+      if (!startedStreamingAudio) {
+        setCurrentTimeSec(0);
+      }
       setDurationSec(totalDurationSec);
       setStatusNote(
         allCached
@@ -482,7 +428,7 @@ export function TextToSpeechSection({
         cacheKey: lastCacheKey,
       });
 
-      if (autoPlay && audioRef.current) {
+      if (autoPlay && audioRef.current && !startedStreamingAudio) {
         const audio = audioRef.current;
         audio.src = url;
         audio.playbackRate = Math.max(0.5, Math.min(2.0, targetSpeed));
@@ -560,12 +506,27 @@ export function TextToSpeechSection({
   };
 
   const handleStopAudio = () => {
+    clearStreamPlaybackQueue();
     const audio = audioRef.current;
     if (!audio) return;
     audio.pause();
+    if (generatedClip) {
+      audio.src = generatedClip.url;
+    }
     audio.currentTime = 0;
     setCurrentTimeSec(0);
     setIsPlaying(false);
+  };
+
+  const seekToSec = (targetSec: number) => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    if (streamPlayingRef.current && generatedClip) {
+      clearStreamPlaybackQueue();
+      audio.src = generatedClip.url;
+    }
+    setCurrentTimeSec(targetSec);
+    audio.currentTime = targetSec;
   };
 
   const handleDownloadWav = () => {
@@ -951,11 +912,37 @@ export function TextToSpeechSection({
         ref={audioRef}
         onTimeUpdate={(e) => setCurrentTimeSec(e.currentTarget.currentTime)}
         onLoadedMetadata={(e) => {
-          if (Number.isFinite(e.currentTarget.duration)) {
+          if (!streamPlayingRef.current && Number.isFinite(e.currentTarget.duration)) {
             setDurationSec(e.currentTarget.duration);
           }
         }}
-        onEnded={() => setIsPlaying(false)}
+        onEnded={() => {
+          if (streamPlayingRef.current) {
+            if (activeStreamChunkUrlRef.current) {
+              URL.revokeObjectURL(activeStreamChunkUrlRef.current);
+              activeStreamChunkUrlRef.current = null;
+            }
+            const nextChunk = streamQueueRef.current.shift();
+            if (nextChunk && audioRef.current) {
+              activeStreamChunkUrlRef.current = nextChunk.url;
+              audioRef.current.src = nextChunk.url;
+              audioRef.current.playbackRate = Math.max(0.5, Math.min(2.0, speed));
+              audioRef.current.volume = Math.max(0, Math.min(1, volume));
+              void audioRef.current.play().catch(() => setIsPlaying(false));
+              return;
+            }
+            if (abortControllerRef.current !== null) {
+              streamWaitingNextRef.current = true;
+              setIsPlaying(false);
+              return;
+            }
+            streamPlayingRef.current = false;
+            if (finalClipUrlRef.current && audioRef.current) {
+              audioRef.current.src = finalClipUrlRef.current;
+            }
+          }
+          setIsPlaying(false);
+        }}
         onPause={() => setIsPlaying(false)}
         onPlay={() => setIsPlaying(true)}
       />
@@ -1010,11 +997,7 @@ export function TextToSpeechSection({
             max={Math.max(durationSec, 0.01)}
             step={0.05}
             value={Math.min(currentTimeSec, Math.max(durationSec, 0.01))}
-            onChange={(e) => {
-              const target = Number(e.target.value);
-              setCurrentTimeSec(target);
-              if (audioRef.current) audioRef.current.currentTime = target;
-            }}
+            onChange={(e) => seekToSec(Number(e.target.value))}
             className="mt-4 w-full accent-blue-600"
           />
 
@@ -1031,11 +1014,7 @@ export function TextToSpeechSection({
                     <React.Fragment key={`${ts.charStart}-${idx}`}>
                       <button
                         type="button"
-                        onClick={() => {
-                          const targetSec = ts.startMs / 1000;
-                          setCurrentTimeSec(targetSec);
-                          if (audioRef.current) audioRef.current.currentTime = targetSec;
-                        }}
+                        onClick={() => seekToSec(ts.startMs / 1000)}
                         className={`rounded px-0.5 transition-colors ${
                           isActive
                             ? 'bg-blue-600 text-white font-medium'

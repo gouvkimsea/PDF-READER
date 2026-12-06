@@ -479,3 +479,163 @@ test('Offline E2E: PDF.js sentence extraction plays real WAV from local Piper wi
   }
 });
 
+function buildTinyMonoWavBase64(sampleCount: number, sampleRate = 22050): string {
+  const bytes = new Uint8Array(44 + sampleCount * 2);
+  const view = new DataView(bytes.buffer);
+  const write = (offset: number, txt: string) => {
+    for (let i = 0; i < txt.length; i++) view.setUint8(offset + i, txt.charCodeAt(i));
+  };
+  write(0, 'RIFF');
+  view.setUint32(4, 36 + sampleCount * 2, true);
+  write(8, 'WAVE');
+  write(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  write(36, 'data');
+  view.setUint32(40, sampleCount * 2, true);
+  for (let i = 0; i < sampleCount; i++) {
+    view.setInt16(44 + i * 2, i % 2 === 0 ? 4000 : -4000, true);
+  }
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+test('PiperVoiceEngine synthesizeClipStream decodes NDJSON WAV chunks, merges audio, and caches', async () => {
+  const wavB64 = buildTinyMonoWavBase64(2205, 22050);
+  let streamRequests = 0;
+  const mockFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input);
+    if (url.endsWith('/api/tts/stream')) {
+      streamRequests++;
+      const lines = [
+        JSON.stringify({
+          chunk_index: 0,
+          total_chunks: 2,
+          text: 'Hello stream.',
+          audio_base64: wavB64,
+          sample_rate: 22050,
+          audio_duration_sec: 0.1,
+          model_version: 'v-stream-1',
+          cache_hit: false,
+          word_timestamps: [
+            { char_start: 0, char_end: 5, start_ms: 0, end_ms: 45 },
+            { char_start: 6, char_end: 12, start_ms: 50, end_ms: 95 },
+          ],
+        }),
+        JSON.stringify({
+          chunk_index: 1,
+          total_chunks: 2,
+          text: 'Second part.',
+          audio_base64: wavB64,
+          sample_rate: 22050,
+          audio_duration_sec: 0.1,
+          model_version: 'v-stream-1',
+          cache_hit: false,
+          word_timestamps: [
+            { char_start: 0, char_end: 6, start_ms: 0, end_ms: 50 },
+            { char_start: 7, char_end: 11, start_ms: 55, end_ms: 95 },
+          ],
+        }),
+      ].join('\n') + '\n';
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const enc = new TextEncoder();
+          controller.enqueue(enc.encode(lines.slice(0, 80)));
+          controller.enqueue(enc.encode(lines.slice(80)));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'application/x-ndjson', 'X-Model-Version': 'v-stream-1' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const piper = new PiperVoiceEngine({
+    baseUrl: 'http://127.0.0.1:8000',
+    fetchImpl: mockFetch,
+    useIndexedDbCache: false,
+  });
+
+  const receivedChunks: number[] = [];
+  const res = await piper.synthesizeClipStream({
+    text: 'Hello stream. Second part.',
+    voiceId: 'en_US-lessac-high',
+    onChunk: (chunk) => {
+      receivedChunks.push(chunk.chunkIndex);
+    },
+  });
+
+  assert.deepEqual(receivedChunks, [0, 1]);
+  assert.equal(res.cached, false);
+  assert.equal(res.blob.size, 44 + 2205 * 2 * 2);
+  assert.equal(res.wordTimestamps.length, 4);
+  assert.equal(res.wordTimestamps[2].startMs, 100);
+  assert.equal(streamRequests, 1);
+
+  // Second call hits in-memory cache cleanly without hitting /api/tts/stream again
+  const cachedRes = await piper.synthesizeClipStream({
+    text: 'Hello stream. Second part.',
+    voiceId: 'en_US-lessac-high',
+  });
+  assert.equal(cachedRes.cached, true);
+  assert.equal(streamRequests, 1);
+});
+
+test('synthesizeClipStream falls back to /api/tts on 404 and mergePcm16WavBlobs resamples cleanly', async () => {
+  const { decodeBase64WavToBlob, mergePcm16WavBlobs, parsePcm16MonoWav } = await import(
+    './tts/wavMerge'
+  );
+  const wav16k = decodeBase64WavToBlob(buildTinyMonoWavBase64(1600, 16000));
+  const wav22k = decodeBase64WavToBlob(buildTinyMonoWavBase64(2205, 22050));
+  const merged = await mergePcm16WavBlobs([wav16k, wav22k]);
+  const parsed = parsePcm16MonoWav(await merged.arrayBuffer());
+  assert.ok(parsed);
+  assert.equal(parsed.sampleRate, 16000);
+  // 1600 frames + resampled 0.1s * 16000 = 3200 mono PCM16 frames
+  assert.equal(parsed.monoPcm16.length, 3200);
+  await assert.rejects(() => mergePcm16WavBlobs([]));
+
+  const fallbackWav = new Uint8Array(await wav22k.arrayBuffer());
+  let hitTtsFallback = 0;
+  const fallbackFetch = (async (input: RequestInfo | URL): Promise<Response> => {
+    const url = String(input);
+    if (url.endsWith('/api/tts/stream')) {
+      return new Response(JSON.stringify({ detail: 'Not Found' }), { status: 404 });
+    }
+    if (url.endsWith('/api/tts')) {
+      hitTtsFallback++;
+      return new Response(fallbackWav, {
+        status: 200,
+        headers: { 'Content-Type': 'audio/wav', 'X-Audio-Duration-Sec': '0.100' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const piper = new PiperVoiceEngine({
+    baseUrl: 'http://127.0.0.1:8000',
+    fetchImpl: fallbackFetch,
+    useIndexedDbCache: false,
+  });
+  let chunkCount = 0;
+  const fallbackRes = await piper.synthesizeClipStream({
+    text: 'Fallback phrase.',
+    voiceId: 'en_US-lessac-medium',
+    onChunk: () => {
+      chunkCount++;
+    },
+  });
+  assert.equal(hitTtsFallback, 1);
+  assert.equal(chunkCount, 1);
+  assert.equal(fallbackRes.blob.size, fallbackWav.byteLength);
+});
+
