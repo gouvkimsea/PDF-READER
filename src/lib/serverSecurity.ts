@@ -208,3 +208,22 @@ export function parseOcrParagraphsResponse(rawText: string | undefined | null): 
   }
   return parsed.paragraphs.map((item) => String(item ?? '').trim()).filter(Boolean);
 }
+
+/**
+ * Returns the Cache-Control header value for a static production file path, or null to inherit defaults.
+ */
+export function getStaticCacheControlHeader(filePath: string): string | null {
+  const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+  if (
+    normalized.endsWith('.html') ||
+    normalized.endsWith('/sw.js') ||
+    normalized.endsWith('/registersw.js') ||
+    normalized.endsWith('.webmanifest')
+  ) {
+    return 'no-cache';
+  }
+  if (normalized.includes('/assets/')) {
+    return 'public, max-age=31536000, immutable';
+  }
+  return null;
+}

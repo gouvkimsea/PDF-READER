@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   AiSlidingWindowRateLimiter,
+  getStaticCacheControlHeader,
   isPlainJsonObject,
   MAX_ASSISTANT_QUESTION_CHARS,
   MAX_ASSISTANT_TITLE_CHARS,
@@ -192,4 +193,16 @@ test('isPlainJsonObject and sanitizeTtsInput validate TTS payloads', () => {
   assert.equal(tts.text, 'Hello world');
   assert.equal(tts.voiceName, 'Kore');
   assert.equal(tts.style, 'Warm voice');
+});
+
+test('getStaticCacheControlHeader sets immutable cache for assets and no-cache for HTML/SW manifests', () => {
+  assert.equal(getStaticCacheControlHeader('D:\\app\\dist\\index.html'), 'no-cache');
+  assert.equal(getStaticCacheControlHeader('/var/www/dist/sw.js'), 'no-cache');
+  assert.equal(getStaticCacheControlHeader('/var/www/dist/registerSW.js'), 'no-cache');
+  assert.equal(getStaticCacheControlHeader('/var/www/dist/manifest.webmanifest'), 'no-cache');
+  assert.equal(
+    getStaticCacheControlHeader('D:\\app\\dist\\assets\\index-ABC123.js'),
+    'public, max-age=31536000, immutable'
+  );
+  assert.equal(getStaticCacheControlHeader('/var/www/dist/favicon.ico'), null);
 });

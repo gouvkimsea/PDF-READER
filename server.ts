@@ -6,6 +6,7 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
   AiSlidingWindowRateLimiter,
+  getStaticCacheControlHeader,
   isPlainJsonObject,
   parseOcrParagraphsResponse,
   sanitizeAssistantInput,
@@ -339,16 +340,9 @@ async function startServer() {
       express.static(distPath, {
         maxAge: '1y',
         setHeaders: (res, filePath) => {
-          const normalized = filePath.replace(/\\/g, '/');
-          if (
-            normalized.endsWith('.html') ||
-            normalized.endsWith('/sw.js') ||
-            normalized.endsWith('/registerSW.js') ||
-            normalized.endsWith('.webmanifest')
-          ) {
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (normalized.includes('/assets/')) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          const cacheControl = getStaticCacheControlHeader(filePath);
+          if (cacheControl) {
+            res.setHeader('Cache-Control', cacheControl);
           }
         },
       })
