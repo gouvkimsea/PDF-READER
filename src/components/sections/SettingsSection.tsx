@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { formatBytes } from '../../lib/formatUtils';
 import { NARRATION_STYLES, SUPPORTED_SPEEDS } from '../../lib/voiceUtils';
@@ -50,6 +50,30 @@ export function SettingsSection({
   onClearServerCache,
   onClearHistory,
 }: SettingsSectionProps) {
+  const [clearingTarget, setClearingTarget] = useState<'local' | 'server' | null>(null);
+  const [cacheFeedback, setCacheFeedback] = useState<string | null>(null);
+
+  const handleClearCacheAction = async (target: 'local' | 'server') => {
+    if (clearingTarget !== null) return;
+    setClearingTarget(target);
+    setCacheFeedback(null);
+    try {
+      if (target === 'local') {
+        await onClearLocalCache();
+        setCacheFeedback('Local browser audio cache cleared.');
+      } else {
+        await onClearServerCache(false);
+        setCacheFeedback('Local Piper server audio cache cleared.');
+      }
+    } catch (err) {
+      setCacheFeedback(
+        err instanceof Error ? err.message : 'Unable to clear audio cache right now.'
+      );
+    } finally {
+      setClearingTarget(null);
+    }
+  };
+
   return (
     <div className="mx-auto flex h-full w-full max-w-4xl flex-col gap-6 px-4 py-6 sm:px-8 sm:py-8">
       <div>
@@ -346,18 +370,19 @@ export function SettingsSection({
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
-              onClick={() => void onClearLocalCache()}
-              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              disabled={clearingTarget !== null}
+              onClick={() => void handleClearCacheAction('local')}
+              className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
-              Clear Local Cache
+              {clearingTarget === 'local' ? 'Clearing Local...' : 'Clear Local Cache'}
             </button>
             <button
               type="button"
-              disabled={!piperAvailable}
-              onClick={() => void onClearServerCache(false)}
+              disabled={!piperAvailable || clearingTarget !== null}
+              onClick={() => void handleClearCacheAction('server')}
               className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
             >
-              Clear Server Cache
+              {clearingTarget === 'server' ? 'Clearing Server...' : 'Clear Server Cache'}
             </button>
             <button
               type="button"
@@ -369,6 +394,11 @@ export function SettingsSection({
             </button>
           </div>
         </div>
+        {cacheFeedback && (
+          <p role="status" className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+            {cacheFeedback}
+          </p>
+        )}
 
         <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-1.5 text-xs text-slate-600 sm:grid-cols-3 dark:text-slate-400">
           <div><kbd className="font-mono text-slate-900 dark:text-slate-200">Space</kbd> Play / Pause</div>
