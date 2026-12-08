@@ -152,8 +152,13 @@ class TestPiperDeveloperPlatform(unittest.TestCase):
             sdk._request = _testclient_request  # type: ignore[method-assign]
             self.assertEqual(sdk.health()["status"], "ok")
             self.assertGreaterEqual(sdk.list_voices()["count"], 1)
+            self.assertGreaterEqual(len(sdk.voice_catalog(include_remote=False)["voices"]), 1)
+            self.assertGreaterEqual(sdk.list_jobs(limit=5, offset=0)["count"], 1)
             wav_bytes, _ = sdk.synthesize("Hello SDK test.")
             self.assertGreater(len(wav_bytes), 44)
+            stream_chunks = list(sdk.synthesize_stream("Stream SDK one. Stream SDK two."))
+            self.assertGreaterEqual(len(stream_chunks), 2)
+            self.assertEqual(stream_chunks[0][1][:4], b"RIFF")
 
     def test_security_headers_applied_across_responses(self) -> None:
         with TestClient(self.app) as client:

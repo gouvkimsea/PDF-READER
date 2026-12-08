@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 
 class PiperPlatformError(RuntimeError):
@@ -86,6 +87,11 @@ class PiperTTSClient:
         raw, _ = self._request("GET", "/api/voices")
         return json.loads(raw.decode("utf-8"))
 
+    def voice_catalog(self, include_remote: bool = False) -> dict[str, Any]:
+        suffix = "true" if include_remote else "false"
+        raw, _ = self._request("GET", f"/api/voices/catalog?include_remote={suffix}")
+        return json.loads(raw.decode("utf-8"))
+
     def synthesize(
         self,
         text: str,
@@ -128,6 +134,73 @@ class PiperTTSClient:
         raw, _ = self._request("POST", "/api/tts/batch", payload=payload)
         return json.loads(raw.decode("utf-8"))
 
+    def synthesize_stream(
+        self,
+        text: str,
+        voice: Optional[str] = None,
+        speed: float = 1.0,
+    ) -> Iterator[tuple[dict[str, Any], bytes]]:
+        """Stream NDJSON audio chunks from `/api/tts/stream`, yielding (metadata, wav_bytes)."""
+        payload: dict[str, Any] = {"text": text, "speed": speed}
+        if voice:
+            payload["voice"] = voice
+
+        def _parse_line(raw_line: bytes) -> Optional[tuple[dict[str, Any], bytes]]:
+            line_str = raw_line.decode("utf-8", errors="replace").strip()
+            if not line_str:
+                return None
+            item = json.loads(line_str)
+            if item.get("error"):
+                raise PiperPlatformError(500, "stream_error", str(item["error"]))
+            wav_b64 = item.get("audio_base64")
+            if not wav_b64:
+                return None
+            return item, base64.b64decode(wav_b64)
+
+        # Allow unit tests overriding `sdk._request` cleanly without breaking live streaming
+        if getattr(self._request, "__func__", None) is not PiperTTSClient._request:
+            raw, _ = self._request(
+                "POST",
+                "/api/tts/stream",
+                payload=payload,
+                accept="application/x-ndjson, application/json",
+            )
+            for line in raw.splitlines():
+                parsed = _parse_line(line)
+                if parsed is not None:
+                    yield parsed
+            return
+
+        body = json.dumps(payload).encode("utf-8")
+        headers = self._headers(
+            {
+                "Accept": "application/x-ndjson, application/json",
+                "Content-Type": "application/json",
+            }
+        )
+        req = urllib.request.Request(
+            f"{self.base_url}/api/tts/stream",
+            data=body,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+                for raw_line in resp:
+                    parsed = _parse_line(raw_line)
+                    if parsed is not None:
+                        yield parsed
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            try:
+                parsed_err = json.loads(raw)
+                err = str(parsed_err.get("error", f"http_{exc.code}"))
+                detail = str(parsed_err.get("detail", raw))
+            except Exception:
+                err = f"http_{exc.code}"
+                detail = raw or str(exc)
+            raise PiperPlatformError(exc.code, err, detail) from exc
+
     def download_clip(self, clip_id: str, as_attachment: bool = True) -> bytes:
         suffix = "?download=true" if as_attachment else ""
         raw, _ = self._request("GET", f"/api/tts/audio/{clip_id}{suffix}", accept="audio/wav")
@@ -145,8 +218,10 @@ class PiperTTSClient:
         raw, _ = self._request("POST", "/api/tts/jobs", payload=payload)
         return json.loads(raw.decode("utf-8"))
 
-    def list_jobs(self, limit: int = 25) -> dict[str, Any]:
-        raw, _ = self._request("GET", f"/api/tts/jobs?limit={int(limit)}")
+    def list_jobs(self, limit: int = 25, offset: int = 0) -> dict[str, Any]:
+        raw, _ = self._request(
+            "GET", f"/api/tts/jobs?limit={int(limit)}&offset={max(0, int(offset))}"
+        )
         return json.loads(raw.decode("utf-8"))
 
     def get_job_status(self, job_id: str) -> dict[str, Any]:
