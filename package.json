@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
+    "dev:piper": "powershell -ExecutionPolicy Bypass -File .\\piper-tts\\scripts\\serve.ps1",
     "start": "node server.ts",
     "build": "vite build",
     "preview": "vite preview",
