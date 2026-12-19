@@ -48,10 +48,11 @@ NODE_ENV=production npm run start
 ```
 
 ### 4. Optional: Start the Local Piper TTS Backend (`http://127.0.0.1:8000`)
-See [piper-tts/README.md](piper-tts/README.md) for setup (`scripts\install.ps1`), then run:
+The Piper API runs as a separate process from the SmartPDF web server. Install it once using the instructions in [piper-tts/README.md](piper-tts/README.md) (`scripts\install.ps1`), then start it from the project root in a second terminal:
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\piper-tts\scripts\serve.ps1
+npm run dev:piper
 ```
+Check that it is ready at `http://127.0.0.1:8000/api/health`. In SmartPDF, open Audio Settings and refresh local voices. Without Piper, SmartPDF can still use Browser Web Speech.
 
 ---
 
