@@ -40,12 +40,20 @@ export function usePWAInstall() {
 
   const install = async (): Promise<boolean> => {
     if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
+    const promptEvent = deferredPrompt;
+
+    try {
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      if (outcome === 'accepted') {
+        setIsInstalled(true);
+        return true;
+      }
+    } catch {
+      return false;
+    } finally {
+      // Install prompt events are single-use, even when the user dismisses them.
       setDeferredPrompt(null);
-      return true;
     }
     return false;
   };
